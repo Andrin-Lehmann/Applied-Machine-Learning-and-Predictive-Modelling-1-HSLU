@@ -1,0 +1,190 @@
+---
+title: "Konzept ML1"
+format: html
+---
+
+# Datenset-Struktur und Splits
+
+## Struktur und Sortierung
+Eine Zeile = Kombination aus year × diagnosis_code × age_group × sex.
+
+Sortierung strikt:
+
+	1.	year aufsteigend
+	2.	diagnosis_code
+	3.	age_group
+	4.	sex
+
+Dies verhindert zeitliche Leckage bei allen Modellarten.
+
+## Train–Test-Split (zeitbasiert, keine Zufallssplits)
+Empfohlen:
+
+- Train: 2003–2017
+- Test: 2018–2023
+
+Alternative bei Bedarf:
+
+- Train: 2003–2018
+- Test: 2019–2023
+
+Wichtig: Alle Gruppen erhalten denselben Zeitcut.
+
+## Cross-Validation innerhalb Training (modellunabhängig für Hyperparameter und Modellwahl)
+
+Rolling-Origin / Expanding-Window:
+
+- Fold 1: Train 2003–2009, Val 2010–2011
+- Fold 2: Train 2003–2011, Val 2012–2013
+- Fold 3: Train 2003–2013, Val 2014–2015
+- Fold 4: Train 2003–2015, Val 2016–2017
+
+Validierungs-Fenster immer später als Train, realistische Prognosesituation.
+
+## Gewichtung
+
+- OLS, GAM, GLM-binary: Gewichte = stationary_cases
+
+*Große Gruppen liefern verlässlichere Gruppenmittelwerte* und sollen daher stärker gewichtet werden.
+
+# Modellspezifikationen, Variablenwahl, Interaktionen, Einfluss der hohen Diagnose-Dimension
+
+## Allgemeines zur Variablenwahl
+
+- largest_canton_name / largest_region_name als Identität des dominanten Versorgertyps; sinnvoll, wenn die 3 dominierenden Standorte strukturell verschieden sind. Kein Ersatz für Klinikanteile, sondern zusätzliche Information über Standorttyp.
+- largest_canton_share / largest_region_share als Konzentrationsmaß (Intensität der Dominanz, nicht Identität).
+- canton_entropy_norm als Maß für räumliche Streuung der Fälle.
+- share_generalclinics / share_centralclinics als funktionale Versorgungsstruktur.
+- diagnosis_code (>200 Levels) ist rein kategorisch (keine Embeddings, keine Hierarchie), wirkt je nach Modellart unterschiedlich stark belastend.
+
+
+## Einfluss der Diagnosedimension (200+ Levels)
+
+### OLS / GLM / Binary-GLM
+
+- Viele Faktorstufen → große Parameterzahl → Risiko instabiler Schätzungen, hohe Varianz, dünne Diagnosegruppen problematisch.
+- Rechenaufwand moderat, aber Modellqualität sinkt, wenn viele seltene Diagnosen enthalten sind.
+- Interaktion year:diagnosis_code erzeugt >200 zusätzliche Parameter → kaum tragfähig ohne regelmäßige Beobachtungen pro Diagnose.
+Lösung:
+- Diagnose als Faktor belassen, aber Interaktion nur verwenden, wenn Diagnosen genügend Beobachtungen aufweisen.
+- Ansonsten Interaktionen ausschließlich über age_group.
+
+### GAM
+
+- diagnosis_code als Faktor problemlos.
+- Keine Smoother pro Diagnose, da nicht sinnvoll und zu hohe Freiheitsgrade.
+- Interaktionen year:diagnosis_code vermeiden; 200+ by-Smoother sind nicht realistisch identifizierbar.
+
+Alternative im GAM:
+
+- s(year) als globaler Trend.
+- s(year, by = age_group) für altersabhängige Trendunterschiede.
+- diagnosis_code als Haupteffekt-Faktor.
+
+GAM verkraftet hohe Faktordimension, solange Interaktionen sparsam sind.
+
+### SVM
+
+- One-Hot-Encoding von 200+ Levels führt zu sehr großem Feature-Raum, besonders für RBF-Kernel.
+- Risiko: seltene Diagnosen dominieren lokale Entscheidungsgrenzen → Overfit.
+
+Empfehlung:
+
+- Diagnose als Faktor nur mit ausreichender Häufigkeit verwenden.
+- Alternativ: Diagnosegruppen außerhalb des Modells zusammenführen (z.B. manuell oder per Clustering), falls nötig.
+
+### Neural Network
+
+- Ohne Embeddings müssen 200+ Faktoren One-Hot-kodiert werden → sehr hoher Inputraum.
+- Netzwerk muss viel Kapazität aufwenden, um seltene Diagnosen sinnvoll zu verarbeiten.
+- Interaktionen entstehen implizit, aber große Diagnose-One-Hots erhöhen Overfit-Gefahr.
+
+Empfehlung:
+
+- Hidden-Layer klein halten.
+- Diagnose ggf. manuell auf gröbere Gruppen reduzieren, falls Verteilung sehr unausgeglichen ist.
+
+### GLM-Poisson
+
+- Diagnose als Faktor machbar.
+- Interaktion year:diagnosis_code erzeugt >200 zusätzliche Terme → kaum stabil schätzbar, wenn Diagnosen ungleich verteilt sind.
+
+Empfehlung:
+
+- Diagnose als Haupteffekt, ohne Jahr-Interaktion.
+- Interaktionen ausschließlich mit age_group.
+
+## Basis-Modell
+
+year + diagnosis_code + age_group + sex
+
+Begründung: Minimale Struktur. Vergleichbar mit Benchmarks. Keine Strukturvariablen → reine Hauptdeterminanten.
+
+## Extended-Modell
+
+- largest_canton_share
+- largest_region_share
+- canton_entropy_norm
+- share_generalclinics
+- share_centralclinics
+- largest_canton_name
+- largest_region_name
+- year:age_group (wenige Stufen, robust, klare medizinische Grundlage)
+
+- year:diagnosis_code nur in Modellen, die ausreichend Beobachtungen pro Diagnose haben (Linearmodelle/GLM) oder regulär trainiert werden können. **Nicht geeignet für: GAM, GLM-Poisson mit dünnen Diagnosegruppen, NN ohne Embedding, SVM mit One-Hot**.
+
+## Keine Interaktionen:
+
+- Name × Share (unterschiedliche Bedeutung, geringe Variation, instabil).
+- Share × Clinic-Shares (Korrelation hoch, uneindeutige Interpretation).
+- Diagnose × Strukturvariablen (Parameterexplosion, geringe Identifizierbarkeit)
+
+# In-Sample Resultate
+
+## Interpretation / Signfikanz
+- Unterschiede zwischen Altersgruppen, Geschlecht und Diagnosen werden sichtbar und zeigen, welche Gruppen systematisch höhere oder niedrigere Aufenthaltsdauer haben.
+- Langfristige Entwicklungen lassen erkennen, ob bestimmte Diagnosen oder Altersgruppen zunehmend komplexere oder kürzere Behandlungen aufweisen.
+- Einfluss dominanter Versorgungsstandorte (largest_canton_name / _region_name) wird sichtbar, insbesondere Unterschiede zwischen Zentrumsspitälern und breiterer Versorgung.
+- Versorgungsstruktur (share_generalclinics / share_centralclinics) erklärt, ob Gruppen stärker durch spezialisierte Kliniken oder Grundversorgung geprägt sind.
+- Konzentration und räumliche Streuung der Versorgung (Shares, Entropie) zeigen, ob Versorgungsorganisation systematisch mit LOS-Niveau zusammenhängt.
+
+## Metriken nebst R2:
+- RMSE: misst durchschnittliche Abweichung in Tagen, direkt interpretierbar.
+- MAE: robust gegenüber Ausreißern, zeigt typische Fehlerhöhe.
+- Deviance (GLM/GAM): geeignet zur Bewertung von Modellen mit nichtlinearer Struktur.
+- AIC/BIC: Vergleich von Modellen mit unterschiedlicher Komplexität.
+
+# Vorgehen für Modellselektion und Prognosebewertung
+
+## Hyperparameter-Tuning (innerhalb Training)
+
+- Zeitbasierte Cross-Validation (Rolling Origin).
+- Tuning aller Modellklassen ausschließlich im Trainingszeitraum.
+- Bewertungsmatrix im CV: RMSE als einheitliche Kernmetrik.
+
+## Vorevaluation Baseline vs. Extended (innerhalb Training)
+
+- Vergleich von Basis- und Extended-Spezifikationen je Modellklasse.
+- Auswahl des pro Modellklasse besten Submodells anhand des CV-RMSE.
+- Diagnose-Interaktionen nur berücksichtigen, wenn im CV stabil und eindeutig vorteilhaft.
+
+## Finale Prognoseevaluation (auf Test)
+
+- Test-Bewertung ausschließlich über RMSE als einheitliche Metrik.
+- Vergleich jedes ausgewählten Submodells gegen zwei naive Benchmarks:
+- Last Year: Prognose = Wert des letzten Trainingsjahres.
+- Rolling Mean (3 Jahre): Prognose = Durchschnitt der letzten drei Trainingsjahre.
+- Einheitlicher Prognosevergleich aller Modelle gegenüber denselben beiden Benchmarks.
+
+## Ergebnisdarstellung
+
+- Pro Modellklasse: bestes Submodell + RMSE-Vergleich zu den beiden Benchmarks.
+- Klare Trennung zwischen Modellwahl (Training/CV) und Prognosebewertung (Test).
+
+# Limitierungen
+
+- Aggregierte Daten erlauben nur gruppenbezogene Aussagen; individuelle Risikoprofile oder patientenspezifische Faktoren bleiben unberücksichtigbar.
+- diagnosis_code mit über 200 Kategorien erzeugt hohe Modellkomplexität; seltene Diagnosen erschweren stabile Schätzungen und Interaktionen auf Diagnoseniveau.
+- Strukturvariablen gelten auf Alters-/Geschlechtsgruppenebene und nicht spezifisch für Diagnosen, sodass intradiagnostische Unterschiede verborgen bleiben.
+- Veränderungen im Versorgungssystem, Kodierverhalten oder Kliniklandschaft außerhalb der historischen Periode sind für kein Modell zuverlässig prognostizierbar.
+- Flexible Modellklassen (z.B. SVM, NN) reagieren empfindlich auf kleine Gruppen und benötigen sorgfältiges Tuning

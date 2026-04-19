@@ -1,0 +1,3775 @@
+---
+title: "Predicting Length of Stay in Swiss Hospitals"
+author: ["Lukas Ledermann", "Mario Meichle", "Andrin Lehmann"]
+title-block-banner: true
+number-sections: true
+number-depth: 3
+toc: true
+toc-location: right
+format:
+  html:
+    code-fold: true
+    code-summary: "Show the code"
+    code-tools: true
+    code-tools-location: body
+    code-line-numbers: true
+    code-block-border-left: true
+    equation-numbering: true
+    callout-numbered: true
+    css: style.css
+editor_options:
+  chunk_output_type: console
+freeze: auto
+execute:
+  warning: false
+  cache: true
+  fig-width: 5.5
+  fig-height: 2.8
+---
+
+```{r}
+#| label: code-loadPackages
+#| echo: false
+#| warning: false
+#| eval: true
+
+library(here)
+library(tidyverse)
+library(pxmake)
+library(readxl)
+library(lubridate)
+library(kableExtra)
+library(readr)
+library(mgcv)
+library(ggplot2)
+library(caret)
+library(e1071)
+library(doParallel)
+library(patchwork)
+```
+
+# Introduction and Motivation
+
+The main motivation of this project is to apply and demonstrate the modelling techniques covered in the lecture. We deliberately selected a dataset that is not drawn from common teaching platforms such as Kaggle or has been widely used in lectures for ages, but instead reflects a real and policy-relevant healthcare setting: aggregated information on hospitalisations in Switzerland by year, diagnosis, age, sex, and regional characteristics. This dataset allows us to explore a rich set of predictors and outcome structures while remaining practically meaningful from a health-services perspective. At the same time, it offers sufficient dimensionality to support the full range of required models.
+
+We will, if appropriate within the selected models, focus on prediction of length of stay (LOS) in hospitals. Already at this stage, however, we anticipate that predictive gains from more complex machine learning methods might be modest. Much of the variation in length of stay is known to be driven by diagnosis groups and demographic structure, meaning that simple historical averages may already capture a substantial share of the signal. Nonetheless, the dataset provides an appropriate and realistic setting to investigate where, and to what extent, more flexible modelling techniques can add value beyond these simple baselines.
+
+**Personal Contributions / Model Ownership:**[^1]
+
+[^1]: For more details and additional responsibilities refer to the uploaded team agreement.
+
+-   Linear Model, Support Vector Machine/Regression: Lukas Ledermann
+-   Generalized Additive Models / Neural Network: Mario Meichle
+-   Generalized Linear Models (Poisson, Binomial): Andrin Lehmann
+
+# Creating integrated Dataset of Swiss Hospital Cases for Predictive Modelling
+
+## Data source and preparation
+
+The datasets used originate from the Swiss Federal Statistical Office’s (FSO) "Medizinische Statistik der Krankenhäuser". We worked with two .px tables:
+
+-   one containing length of stay, stationary cases/patients and care days (i.e. reporting units/indicators) by age groups, sex, and diagnosis
+-   and a second covering hospital region, canton, type of hospital, age groups, and sex for the same and even more reporting units outlined above
+
+Both required *reshaping* from long to wide format to make the reporting units/indicators as variables. Variables were *renamed* for clarity and consistency (e.g., Geschlecht → `sex`, Jahr → `year`, Diagnosegruppe (ICD10) → `diagnosis_code`). Coded values were *recoded* into interpretable labels (e.g., sex from 0/1/2 to total/male/female). Additionally, *descriptive labels* for ICD-10 diagnosis groups, hospital operating types, and geographic units (cantons and regions) were *merged in from metadata* tables, ensuring that both numeric codes and human-readable descriptions are available for analysis.
+
+```{r}
+#| label: code-definePaths
+#| echo: false
+
+# datasets raw
+folder.data <- "data"
+path.dataset.full_clean <- here(folder.data,"dataset_full_clean.rds")
+path.dataset.full_clean_noTotal <- here(folder.data,"dataset_full_clean_noTotal.rds")
+path.dataset.full_cleanCSV <- here(folder.data,"dataset_full_clean.csv")
+path.dataset.full_clean_noTotalCSV <- here(folder.data,"dataset_full_clean_noTotal.csv")
+
+# datasets for prediction of LOS
+path.pred_LOS <- here(folder.data, "dataset_pred_LOS.rds")
+path.pred_LOS.train <- here(folder.data, "dataset_pred_LOS_train.rds")
+path.pred_LOS.test  <- here(folder.data, "dataset_pred_LOS_test.rds")
+
+# path models and model results
+
+folder.models <- here("model_results")
+
+path.model_lmBaseline <- here(folder.models, "lm_baseline.rds")
+path.model_lmExtended <- here(folder.models, "lm_extended.rds")
+
+path.model_gamBaseline <- here(folder.models, "gam_baseline.rds")
+path.model_gamExtended <- here(folder.models, "gam_extended.rds")
+path.model_gamCV <- here(folder.models, "gam_cv.rds")
+
+path.model_NNBaseline <- here(folder.models, "nn_baseline.rds")
+path.model_NNExtended <- here(folder.models, "nn_extended.rds")
+
+path.model_glmPoisBaseline <- here(folder.models, "glmPois_baseline.rds")
+path.model_glmPoisQuasi <- here(folder.models, "glmPois_quasi.rds")
+
+path.model_glmLogitBaseline <- here(folder.models, "glmLogit_baseline.rds")
+
+path.model_svrBaseline <- here(folder.models, "svr_baseline.rds")
+path.model_svrTuneOut <- here(folder.models, "svr_tune_out.rds")
+
+```
+
+```{r}
+#| label: code-checkFiles
+#| echo: false
+#| eval: true
+
+# some functions for checking if datasets exist locally
+
+has_dataset_full_clean <- function() {
+  file.exists(path.dataset.full_clean)
+}
+
+has_dataset_full_clean_noTotal <- function() {
+  file.exists(path.dataset.full_clean_noTotal)
+}
+
+has_dataset_full_cleanCSV <- function() {
+  file.exists(path.dataset.full_cleanCSV)
+}
+has_dataset_full_clean_noTotalCSV <- function() {
+  file.exists(path.dataset.full_clean_noTotalCSV)
+}
+
+has_dataset_pred_LOS <- function() {
+  file.exists(path.pred_LOS)
+}
+
+has_dataset_pred_LOS_train <- function() {
+  file.exists(path.pred_LOS.train)
+}
+
+has_dataset_pred_LOS_test <- function() {
+  file.exists(path.pred_LOS.test)
+}
+```
+
+```{r}
+#| label: code-importDatasets
+#| echo: true
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+# DATASET 1
+# ---------
+
+# if dataset exists locally, import it, otherwise start with import raw data
+
+if (has_dataset_full_clean()) {
+  dataset_full_clean <- readRDS("data/dataset_full_clean.rds")
+} else {
+
+  ## Import dataset1
+  set1_age_sex_diagnosis <- px(
+    input = here("data", "set1_age_sex_diagnosis.px"),
+    validate = TRUE
+  )
+
+  ## get data of set1 and rename columns
+  age_sex_diagnosis <- set1_age_sex_diagnosis$data %>% 
+    pivot_wider(
+      names_from = Beobachtungseinheit,
+      values_from = figures_
+    ) %>%
+    mutate(
+      Jahr = as.integer(Jahr),
+      Geschlecht = recode(
+        Geschlecht,
+        "0" = "total",
+        "1" = "male",
+        "2" = "female"
+      )
+    ) %>%
+    rename(
+      age = Altersklasse,
+      sex = Geschlecht,
+      diagnosis_code = "Diagnosegruppe (ICD10)",
+      year = Jahr,
+      stationary_cases = "Stationäre Fälle",
+      stationary_patients = "Stationäre Patienten",
+      days_care = Pflegetage,
+      avg_length_stay_d = "Durchschnittliche Aufenthaltsdauer in Tagen"
+    )
+
+  ## join diagnosis names to diagnosis code from px file to dataset 1
+  diagnosis_codes <- set1_age_sex_diagnosis$cells2 %>%
+    filter(`variable-code` == "Diagnosegruppe (ICD10)", language == "de") %>%
+    select(code, value) %>%
+    rename(diagnosis_descr = value)
+
+  age_sex_diagnosis_named <- age_sex_diagnosis %>%
+    left_join(
+      y = diagnosis_codes,
+      join_by(diagnosis_code == code)
+    )
+}
+
+# DATASET 2
+# ---------
+
+# do only if dataset not already exists in memory
+
+if (exists("dataset_full_clean")) {
+} else {
+
+  ## Import dataset2
+  set2_hospital_region_canton_age_sex <- px(
+    input = here("data", "set2_hospital_region_canton_age_sex.px"),
+    validate = TRUE
+  )
+
+  ## get data of set2 and rename columns
+  hospital_region <- set2_hospital_region_canton_age_sex$data %>% 
+    pivot_wider(
+      names_from = Beobachtungseinheit,
+      values_from = figures_
+    ) %>%
+    mutate(
+      Jahr = as.integer(Jahr),
+      Geschlecht = recode(
+        Geschlecht,
+        "0" = "total",
+        "1" = "male",
+        "2" = "female"
+      )
+    ) %>%
+    rename(
+      operating_type = Betriebstyp,
+      region_canton_code = "Grossregion (<<) / Kanton (-)",
+      age = Altersklasse,
+      sex = Geschlecht,
+      year = Jahr,
+      stationary_cases = "Stationäre Fälle",
+      ambulatory_contacts = "Patientenkontakte ambulant",
+      stationary_patients = "Stationäre Patienten",
+      ambulatory_patients = "Ambulante Patienten",
+      days_care = Pflegetage,
+      avg_length_stay_d = "Durchschnittliche Aufenthaltsdauer in Tagen",
+      stationary_exits = "Austritte (stationär)",
+      stationary_entries = "Eintritte (stationär)",
+    )
+
+  ## get operating type names from px-file and prepare for join
+  operating_type_names <- set2_hospital_region_canton_age_sex$cells2 %>%
+    filter(`variable-code` == "Betriebstyp", language == "de") %>%
+    select(code, value) %>%
+    rename(operating_type_name = value,
+          operating_type = code) %>% 
+    mutate(
+      operating_type_name = str_replace_all(operating_type_name,"[^[:alnum:]äöüÄÖÜß ]", "") %>% 
+        str_squish()
+    )
+
+  ## get region/canton names from px-file, create new variable entity (for filtering purposes in analysis) and prepare for join
+  region_canton_names <- set2_hospital_region_canton_age_sex$cells2 %>%
+    filter(`variable-code` == "Grossregion (<<) / Kanton (-)", language == "de") %>%
+    select(code, value) %>%
+    rename(region_canton_name = value) %>% 
+    mutate(
+      # clean the value column
+      region_canton_name = str_replace_all(region_canton_name, "[^[:alnum:]äöüÄÖÜß ]", "") %>%
+                    str_squish(),
+      
+      # classify entity type
+      geographic_entity = case_when(
+        code == "8100" ~ "Schweiz",
+        code == "ZY"   ~ "Ausland",
+        code == "ZX"   ~ "Unknown",
+        str_detect(code, "^[A-Z]$") ~ "Region",   # single capital letter
+        TRUE ~ "Canton"
+      )
+    ) %>% 
+    rename(region_canton_code = code)
+
+  ## check occurences in regions/cantons
+  region_canton_names %>%
+    group_by(geographic_entity) %>%
+    summarise(
+      n_codes  = n_distinct(region_canton_code),
+      n_labels = n_distinct(region_canton_name)
+    )
+
+  ## join to dataset 2 
+  hospital_region_named <- hospital_region %>%
+    left_join(operating_type_names, by = c("operating_type" = "operating_type")) %>%
+    left_join(region_canton_names, by = c("region_canton_code" = "region_canton_code"))
+}
+
+```
+
+## Enrichment strategy
+
+As we wanted to keep the information on diagnosis level from the first data set, a major consideration was to enrich it the second data set (hospital region/canton), as this is not defined at the diagnosis level. Directly merging it with the first data set would have multiplied rows and artificially inflated the data set in ways detrimental to machine learning tasks (i.e. creating additional observations). Instead, we used it to derive new features that summarize the distribution of stationary cases across geography and hospital types per age–sex–year group while keeping the diagnosis-level structure intact and enriched the first dataset. The derived features include:
+
+-   relative importance of clinic types (e.g., share of cases treated in general vs. spezialized resp. central vs. Grundversorgung clinics)
+-   entropy of canton distribution, i.e. a 0 to 1 index measuring how evenly stationary cases are distributed across cantons, with higher values indicating a more dispersed, less concentrated geographic utilisation pattern[^2]
+-   measures of concentration (e.g., share resp. name of the largest canton or region)
+
+[^2]: Unlike individual canton shares, which only describe the dominance of a single canton, the entropy index captures the overall distributional structure across all cantons simultaneously, making it a more complete and comparable measure of geographic concentration.
+
+```{r}
+#| label: code-enrichWriteDataset
+#| echo: true
+#| results: "hide"
+#| message: false
+#| warning: false
+
+# ENRICH DATASET
+# --------------
+
+# hospital region named is not on diagnosis level, joining it with age_sex_diagnosis would multiplicate rows for each diagnosis, a problem for ML models
+# therefore hospital region dataset is used to create new features that can be mapped on age, sex, year without duplicating observations on diagnosis level
+
+# do only if dataset not already exists in memory
+
+if (exists("dataset_full_clean")) {
+} else {
+
+  ## Canton features, i.e. dispersion/concentration of stationary cases across cantons
+  canton_features <- hospital_region_named %>%
+    filter(geographic_entity == "Canton") %>%
+    group_by(age, sex, year, region_canton_name) %>%
+    summarise(cases = sum(stationary_cases, na.rm = TRUE), .groups = "drop") %>%
+    group_by(age, sex, year) %>%
+    mutate(share = cases / sum(cases, na.rm = TRUE)) %>%
+    summarise(
+      largest_canton_name  = region_canton_name[which.max(share)],
+      largest_canton_share = max(share, na.rm = TRUE),
+      canton_entropy_norm  = {
+        canton_shares <- share[share > 0]
+        H_raw  <- -sum(canton_shares * log(canton_shares))
+        H_norm <- H_raw / log(length(canton_shares))
+        H_norm
+      },
+      .groups = "drop"
+    )
+
+  ## Regional features, i.e. name and share of the largest region regarding stationary cases
+  region_features <- hospital_region_named %>%
+    filter(geographic_entity == "Region") %>%
+    group_by(age, sex, year, region_canton_name) %>%
+    summarise(cases = sum(stationary_cases, na.rm = TRUE), .groups = "drop") %>%
+    group_by(age, sex, year) %>%
+    mutate(share = cases / sum(cases, na.rm = TRUE)) %>%
+    summarise(
+      largest_region_name  = region_canton_name[which.max(share)],
+      largest_region_share = max(share, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  ## Operating type features, i.e. comparing general vs. special clinics and larger clinics (Zentrumsversorgung) vs. smaller clinics (Grundversorgung)
+  operating_type_features1 <- hospital_region_named %>%
+    group_by(age, sex, year, operating_type_name) %>%
+    summarise(cases = sum(stationary_cases, na.rm = TRUE)) %>% 
+    filter(operating_type_name %in% c("Allgemeine Krankenhäuser","Spitäler Total")) %>% 
+    pivot_wider(names_from = "operating_type_name",
+                values_from = cases) %>% 
+    mutate(share_generalclinics = `Allgemeine Krankenhäuser`/`Spitäler Total`) %>% 
+    select(age, sex, year, share_generalclinics) %>% 
+    ungroup()
+
+  operating_type_features2 <- hospital_region_named %>%
+    group_by(age, sex, year, operating_type_name) %>%
+    summarise(cases = sum(stationary_cases, na.rm = TRUE)) %>% 
+    filter(operating_type_name %in% c("Zentrumsversorgung","Grundversorgung")) %>% 
+    pivot_wider(names_from = "operating_type_name",
+                values_from = cases) %>% 
+    mutate(share_centralclinics = Zentrumsversorgung/(Zentrumsversorgung + Grundversorgung)) %>% 
+    select(age, sex, year, share_centralclinics) %>% 
+    ungroup()
+
+  operating_type_features_all <- operating_type_features1 %>% 
+    left_join(operating_type_features2,
+              join_by(age, sex, year))
+
+  # join the three feature sets into one
+  all_features <- canton_features %>%
+    left_join(region_features, by = c("age", "sex", "year")) %>%
+    left_join(operating_type_features_all, by = c("age", "sex", "year"))
+
+  # enrich diagnosis data set
+  age_sex_diagnosis_enriched <- age_sex_diagnosis_named %>%
+    left_join(all_features, by = c("age", "sex", "year"))
+
+  # check size of enriched data set
+  nrow(age_sex_diagnosis_enriched) == nrow(age_sex_diagnosis_named)
+}
+
+# CREATE DATE AND WRITE FINAL DATASET
+# -----------------------------------
+
+# do only if dataset not already exists in memory
+if (exists("dataset_full_clean")) {
+} else {
+
+  # define year as date
+  age_sex_diagnosis_enriched <- age_sex_diagnosis_enriched %>%
+    mutate(year = ymd(paste0(year, "-12-31")))
+
+  # keep everything
+  dataset_full_clean <- age_sex_diagnosis_enriched
+}
+
+# create only if dataset not already exists locally, otherwise import it
+if (has_dataset_full_clean_noTotal()) {
+  dataset_full_clean_noTotal <- readRDS("data/dataset_full_clean_noTotal.rds")
+} else {
+  # exclude totals (age = "Total", sex = "total", or ICD10-Total)
+  dataset_full_clean_noTotal <- dataset_full_clean %>%
+    filter(!(age == "Total" | sex == "total" | diagnosis_descr == "ICD-10 Total"))
+}
+
+# write CSV (Excel-friendly UTF-8 with BOM)
+if (!has_dataset_full_cleanCSV()) {
+  write_excel_csv(dataset_full_clean, here("data","dataset_full_clean.csv"))
+}
+if (!has_dataset_full_clean_noTotalCSV()) {
+  write_excel_csv(dataset_full_clean_noTotal, here("data","dataset_full_clean_noTotal.csv"))
+}
+
+# write RDS (for safe reloading in R)
+if (!has_dataset_full_clean()){
+  write_rds(dataset_full_clean, here("data","dataset_full_clean.rds"))
+}
+if (!has_dataset_full_clean_noTotal()){
+  write_rds(dataset_full_clean_noTotal, here("data","dataset_full_clean_noTotal.rds"))
+}
+```
+
+## Properties of the final dataset
+
+Totals and aggregate categories (e.g., “ICD-10 Total”) were excluded from the clean version used for modeling to avoid double counting. The final enriched data set contains *248,640 observations* and *16 variables* (see @tbl-summaryDataTotal). Variable types are well balanced and fulfill the course requirements (@tbl-summaryCombined), representing a coherent mix of predictors across demographic, diagnostic, geographic, and institutional dimensions, allowing to apply the required range of models.
+
+```{r}
+#| label: code_describeDataset
+#| echo: false
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+# Descriptive tables for dataset_full_clean_noTotal
+
+# classifier tailored to your project
+classify_var <- function(varname, x) {
+  if (varname == "sex") {
+    "binary"
+  } else if (inherits(x, "Date")) {
+    "date"
+  } else if (is.numeric(x)) {
+    if (all(x %in% c(0, 1), na.rm = TRUE)) {
+      "binary"
+    } else if (all(x == floor(x), na.rm = TRUE) && all(x >= 0, na.rm = TRUE)) {
+      "count"
+    } else {
+      "continuous"
+    }
+  } else if (is.factor(x) || is.character(x)) {
+    "categorical"
+  } else {
+    "other"
+  }
+}
+
+# summary: rows & vars
+desc_table_summary <- tibble(
+  n_rows = nrow(dataset_full_clean_noTotal),
+  n_vars = ncol(dataset_full_clean_noTotal)
+)
+
+# per-variable types
+desc_table_details <- tibble(
+  variable = names(dataset_full_clean_noTotal),
+  type = map2_chr(names(dataset_full_clean_noTotal),
+                  dataset_full_clean_noTotal,
+                  classify_var)
+)
+
+# counts per type (quick check vs. course requirements)
+desc_type_counts <- desc_table_details %>%
+  count(type, name = "n_vars")
+```
+
+```{r}
+#| label: tbl-summaryDataTotal
+#| tbl-cap: "Summary of dataset - Nr. observations and variables"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+
+desc_table_summary %>%
+  kable(align = "l", booktabs = TRUE, col.names = c("Nr. observations","Nr. variables")) %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 10)
+
+```
+
+```{r}
+#| label: code-summaryCombined-prep
+#| echo: false
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+combined <- desc_table_details %>%
+  group_by(type) %>%
+  summarise(
+    variables = paste(variable, collapse = ", "),
+    n = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(type)
+```
+
+```{r}
+#| label: tbl-summaryCombined
+#| tbl-cap: "Summary of dataset – Variable types, variables per type, and counts"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+
+combined %>%
+  kable(
+    align = "l",
+    booktabs = TRUE,
+    col.names = c("Variable type", "Variables", "Nr. variables")
+  ) %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 10)
+```
+
+# Predicting Length of Stay (LOS) in Hospitals
+
+We focus on *modelling an predicting average length of hospital stays in days* (`avg_length_stay_d`, LOS) trying to identify *which demographic, medical, and system-level factors drive duration* and *evaluate predictive performance* of different models (e.g. to enable policy makers or hospitals to predict capacity utilization based on dynamics of the underlying factors).
+
+## Conceptual Rationale for Variable Selection
+
+We will use the following predictors, mainly based on a conceptual rather than pure statistical rationale:
+
+-   *Demographics:* `age`, `sex` (basic patient characteristics influencing treatment needs)
+-   *Medical context:* `diagnosis_code` (main clinical driver of stay duration)
+-   *Temporal trend:* `year` (captures evolving medical practice or policy effects)
+-   *System structure:* `share_generalclinics` and `share_centralclinics` (describe specialization and supply structure)
+-   *Regional dominance:* - `largest_canton_name`, `largest_region_name`, `largest_canton_share`, `largest_region_share` (quantify and label dominance of specific cantons resp. regions)
+-   *Regional dispersion:* `canton_entropy_norm` (dispersion of hospital use across cantons)
+
+Excluded predictors:
+
+-   `diagnosis_descr` (duplicates diagnosis_code)
+
+Included as starting point but only selectively used (depending on model):
+
+-   `days_care` (response variable is derivative)
+-   `stationary_cases` (response variable is derivative)
+-   `stationary_patients` (potential volume effect, but highly correlated with `stationary_cases`)
+
+## Data Cleaning and Preparation
+
+**Removing empty observations, relabel categories, convert to factors**
+
+To prepare the data for modelling average length of stay, the original dataset was cleaned and reduced to a focused analysis dataset, reducing the size of the dataset from around 249K to 147K observations:
+
+-   removing variables not needed for modelling (`diagnosis_descr`),
+-   excluding rows with zero stationary cases (empyt observations)
+-   converting age codes (e.g. "00", "05", "10") into meaningful age-group categories (0–4, 5–9, ..., 95+) and convert them to factors
+-   converting relevant categorical predictors (e.g. `sex`, `diagnosis_code`, etc.) into factors for correct handling in statistical models
+
+```{r}
+#| label: code-create_dataset_pred_LOS
+#| echo: true
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+# if dataset exists locally, import it, otherwise create it
+if (has_dataset_pred_LOS()) {
+  dataset_pred_LOS <- read_rds(here("data", "dataset_pred_LOS.rds"))
+} else {
+
+  dataset_pred_LOS <- dataset_full_clean_noTotal %>%
+    # remove variables not needed for modelling
+    select(
+      -diagnosis_descr
+    ) %>%
+    # remove rows with zero stationary cases
+    filter(stationary_cases > 0) %>%
+    
+    # convert age codes into age groups
+    mutate(
+      age_num = as.integer(age),
+      age_group = case_when(
+        age_num == 0  ~ "0-04",
+        age_num == 5  ~ "05-09",
+        age_num == 10 ~ "10-14",
+        age_num == 15 ~ "15-19",
+        age_num == 20 ~ "20-24",
+        age_num == 25 ~ "25-29",
+        age_num == 30 ~ "30-34",
+        age_num == 35 ~ "35-39",
+        age_num == 40 ~ "40-44",
+        age_num == 45 ~ "45-49",
+        age_num == 50 ~ "50-54",
+        age_num == 55 ~ "55-59",
+        age_num == 60 ~ "60-64",
+        age_num == 65 ~ "65-69",
+        age_num == 70 ~ "70-74",
+        age_num == 75 ~ "75-79",
+        age_num == 80 ~ "80-84",
+        age_num == 85 ~ "85-89",
+        age_num == 90 ~ "90-94",
+        age_num == 95 ~ "95+",
+        TRUE ~ NA_character_
+      ),
+
+      # convert to factor, maintain ascending ordering based on age
+      age_group = factor(
+        age_group,
+        levels = c(
+          "0-04","05-09","10-14","15-19","20-24","25-29","30-34",
+          "35-39","40-44","45-49","50-54","55-59","60-64",
+          "65-69","70-74","75-79","80-84","85-89","90-94","95+"
+        )
+      )
+    ) %>%
+    
+    # convert needed variables to factors
+    mutate(
+      sex = factor(sex),
+      diagnosis_code = factor(diagnosis_code),
+      largest_region_name = factor(largest_region_name),   
+      largest_canton_name = factor(largest_canton_name),
+      age = NULL,
+      age_num = NULL
+    )
+}
+
+```
+
+```{r}
+#| label: code-mappingICD
+#| echo: false
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+diagnosis_mapping <- dataset_full_clean_noTotal |>
+  select(diagnosis_code, diagnosis_descr) |>
+  distinct() |>
+  arrange(diagnosis_code)
+
+```
+
+**Log-transforming continuous (and count) variables**
+
+The continuous and count variables in the cleaned subset were inspected visually using histograms to evaluate skewness. The non-transformed variable (@fig-hist_contCount) show pronounced right-skew and long tails, especially for the count variables. After applying a log transformation[^3], the distributions become noticeably more symmetric (@fig-hist_contCount_log). This reduces the influence of extreme observations and yields a scale more suitable for modelling. We therefore will use *log-transformed continuous and count predictors*.
+
+[^3]: we added 1 to variable for dealing with potential zero-values of response
+
+**LOS is derived from two count variables**
+
+As @eq-FormulaLOS shows, LOS (i.e. `avg_length_stay_d`) is mathematically derived from `days_care`and `stationary_cases`:
+
+$$
+\scriptsize
+\text{LOS} = \frac{\text{days\_care}}{\text{stationary\_cases}}
+$$ {#eq-FormulaLOS}
+
+These variables must therefore not be used as predictors in models with LOS as direct response variable. Furthermore `stationary patients` is highly correlated with stationary cases and could introduce multicollinearity too. However, they could be used in alternative model specifications (e.g. as offset when predicting `days_care` directly) or as additional predictors if the response variable is changed (e.g. to classification of LOS above/below median).
+
+```{r}
+#| label: fig-hist_contCount
+#| fig-cap: "Distribution continuous and count variables"
+#| echo: false
+#| warning: false
+#| message: false
+
+# continuous and count variables potentially skewed
+cont_count_vars <- c(
+  "stationary_cases",
+  "stationary_patients",
+  "days_care",
+  "avg_length_stay_d"
+)
+
+dataset_pred_LOS %>%
+  # keep only the three columns
+  select(all_of(cont_count_vars)) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  theme_minimal(base_size = 11) +
+  labs(x = "Value", y = "Frequency")
+
+```
+
+```{r}
+#| label: fig-hist_contCount_log
+#| fig-cap: "Distribution continuous and count variables log-transformed"
+#| echo: false
+#| warning: false
+#| message: false
+
+dataset_pred_LOS %>%
+  # keep only the three columns
+  select(all_of(cont_count_vars)) %>%
+  mutate(across(everything(), log1p)) %>% 
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  theme_minimal(base_size = 11) +
+  labs(x = "log(Value + 1)", y = "Frequency")
+
+```
+
+**Adding year as numeric variable**
+
+As for some models time trends will be included as predictors we add variable `year_num` based on the date.
+
+```{r}
+#| label: code-prepareDataset
+#| echo: true
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+# only mutate if not existing resp. not being loaded before
+if (has_dataset_pred_LOS()) {
+} else {
+  dataset_pred_LOS <- dataset_pred_LOS |> 
+    mutate(
+      log.avg_length_stay_d = log1p(avg_length_stay_d),
+      log.days_care = log1p(days_care),
+      log.stationary_cases = log1p(stationary_cases),
+      log.stationary_patients = log1p(stationary_patients) 
+    ) |> 
+    mutate(year_num = year(year))
+  write_rds(dataset_pred_LOS, path.pred_LOS)
+}
+```
+
+## Splitting Datasets for Model Evaluation
+
+**Initial train/test split**
+
+The complete dataset is first divided into a training and a test set using a time-based 80/20 split. This ensures that all models are trained exclusively on earlier years and evaluated in the comparison on later, unseen years, reflecting a realistic forecasting setting and preventing temporal information leakage. The split is created once at the beginning and is kept identical across all models. Since the prediction target (LOS) is continuous, no stratification was applied.
+
+```{r}
+#| label: code-loadORcreateTrainTest
+#| echo: true
+#| results: "hide"
+#| message: false
+#| warning: false
+#| eval: true
+
+# if file exists load, otherwise create it
+if (has_dataset_pred_LOS_train() & has_dataset_pred_LOS_test()) {
+  dataset_pred_LOS_train <- read_rds(path.pred_LOS.train)
+  dataset_pred_LOS_test <- read_rds(path.pred_LOS.test)
+} else {
+  dataset_pred_LOS <- dataset_pred_LOS[order(dataset_pred_LOS$year), ]
+
+  years <- sort(unique(dataset_pred_LOS$year))
+  cutoff_year <- years[floor(length(years) * 0.8)]
+
+  dataset_pred_LOS_train <- subset(dataset_pred_LOS, year <= cutoff_year)
+  dataset_pred_LOS_test  <- subset(dataset_pred_LOS, year >  cutoff_year)
+
+  write_rds(dataset_pred_LOS_train, here("data", "dataset_pred_LOS_train.rds"))
+  write_rds(dataset_pred_LOS_test,  here("data", "dataset_pred_LOS_test.rds"))
+}
+```
+
+**Model-specific cross-validation on the training dataset**
+
+All models are fitted on the 80% training subset. Hyperparameter tuning and evaluation of model specifications are conducted within this training data using time-based cross-validation (rolling or expanding windows) to respect the temporal ordering. This applies to all regression-type models (linear model, GAM, Poisson GLM, neural network, regression SVM). If a classification task is introduced (e.g. binary GLM or classification-based SVM), the same time-based CV is used, but folds are constructed so that the class distribution is checked and remains adequate in each validation window, preserving temporal structure while ensuring model tuning is not distorted by class imbalance.
+
+## Naive Benchmark Model for Performance Evaluation
+
+As outlined in the introduction, the aggregated character of our dataset limits the amount of usable information and thereby restricts the potential gains from more complex models. Much of the variation in LOS is probably driven by diagnosis groups and demographic structure. Aggregated annual values contain these patterns in a highly compressed form, meaning that additional model complexity can only extract limited new signal. For increased predictive value, our dataset would require more granular data (e.g., individual patient records with comorbidities, treatment details, etc.) to capture the multifaceted drivers of LOS.[^4] We define two naive benchmark models serving as simple yet fair reference to assess if the examined methods deliver predictive value beyond simple historical averages:
+
+[^4]: a popular Kaggle use case on US data).
+
+-   *Last Year*: uses the average LOS of the final training year as the prediction.
+-   *Rolling Mean (3 Years)*: uses the average LOS of the last three training years.
+
+Because both approaches rely solely on historical group-level averages, they reflect exactly the information that more complex models must also extract from these aggregated data. We already evaluate these models on the test dataset, @tbl-naive-benchmarks shows the mean average error (MAE, reflects the average absolute, i.e. *typical prediction error*) and the root mean squared error (RMSE, places greater weight on larger deviations, i.e. *extreme prediction errors*) on the log-scale and back-transformed scale. We will later reuse these values in @sec-ModelComparison when comparing all models. For a first interpretation of see Section @sec-EDA.
+
+```{r}
+#| label: code-benchmarkRMSE
+#| echo: true
+#| message: false
+#| warning: false
+
+train_years <- sort(unique(dataset_pred_LOS_train$year_num))
+last_year   <- max(train_years)
+last3_years <- tail(train_years, 3)
+
+# Last Year: per-group log prediction from last training year
+bench_last_year <- dataset_pred_LOS_train %>%
+  filter(year_num == last_year) %>%
+  select(diagnosis_code, age_group, sex, log.avg_length_stay_d) %>%
+  rename(pred_log_last_year = log.avg_length_stay_d)
+
+# Rolling Mean (3 Years)
+bench_roll3 <- dataset_pred_LOS_train %>%
+  filter(year_num %in% last3_years) %>%
+  group_by(diagnosis_code, age_group, sex) %>%
+  summarise(pred_log_roll3 = mean(log.avg_length_stay_d, na.rm = TRUE), .groups = "drop")
+
+# Join to temporary test set
+test_with_preds <- dataset_pred_LOS_test %>%
+  left_join(bench_last_year, by = c("diagnosis_code", "age_group", "sex")) %>%
+  left_join(bench_roll3,     by = c("diagnosis_code", "age_group", "sex"))
+
+# True values
+test_true_log <- test_with_preds$log.avg_length_stay_d
+test_true     <- expm1(test_true_log)
+
+# Predictions
+pred_last_year_log <- test_with_preds$pred_log_last_year
+pred_roll3_log     <- test_with_preds$pred_log_roll3
+
+pred_last_year <- expm1(pred_last_year_log)
+pred_roll3     <- expm1(pred_roll3_log)
+
+# RMSE (log scale)
+rmse_log_last_year  <- sqrt(mean((pred_last_year_log - test_true_log)^2, na.rm = TRUE))
+rmse_log_roll3_mean <- sqrt(mean((pred_roll3_log     - test_true_log)^2, na.rm = TRUE))
+
+# RMSE (original scale)
+rmse_bt_last_year   <- sqrt(mean((pred_last_year - test_true)^2, na.rm = TRUE))
+rmse_bt_roll3_mean  <- sqrt(mean((pred_roll3     - test_true)^2, na.rm = TRUE))
+
+# MAE (log scale)
+mae_log_last_year  <- mean(abs(pred_last_year_log - test_true_log), na.rm = TRUE)
+mae_log_roll3_mean <- mean(abs(pred_roll3_log     - test_true_log), na.rm = TRUE)
+
+# MAE (original scale)
+mae_bt_last_year   <- mean(abs(pred_last_year - test_true), na.rm = TRUE)
+mae_bt_roll3_mean  <- mean(abs(pred_roll3     - test_true), na.rm = TRUE)
+```
+
+```{r}
+#| label: tbl-naive-benchmarks
+#| tbl-cap: "Predictive performance of naive benchmark models"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+
+naive_results <- data.frame(
+  Model      = c("Last Year", "Rolling Mean (3 Years)"),
+  RMSE_log   = c(rmse_log_last_year,     rmse_log_roll3_mean),
+  RMSE_days  = c(rmse_bt_last_year,      rmse_bt_roll3_mean),
+  MAE_log    = c(mae_log_last_year,      mae_log_roll3_mean),
+  MAE_days   = c(mae_bt_last_year,       mae_bt_roll3_mean)
+)
+
+kable(
+  naive_results,
+  format = "html",
+  booktabs = TRUE,
+  digits = 4,
+  col.names = c(
+    "Model",
+    "RMSE (log-scaled)",
+    "RMSE (days)",
+    "MAE (log-scaled)",
+    "MAE (days)"
+  )
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+
+```
+
+## Exploratory Data Analysis {#sec-EDA}
+
+Before estimating the models we analyze the response variable (@tbl-los-summary) and visualize potential relationships between the log-transformed response and the predictors (@fig-scatter_preanalysis and @fig-boxplots_factors). Diagnosis codes are only shown for the ten most frequent diagnosis codes (@fig-boxplot_diagnosis_top10, for descriptions see @tbl-top10_diagnosis_mapping in @sec-appendixa), as the full factor is too large to be meaningfully visualized.
+
+### Descriptive statistics of response variable
+
+@tbl-los-summary reports descriptive statistics for the untransformed LOS, providing an interpretable overview of the distribution of the outcome variable before applying the log transformation used later for modelling.
+
+```{r}
+#| label: tbl-los-summary
+#| tbl-cap: "Summary statistics for average length of stay (LOS)"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+
+los_stats <- data.frame(
+  Variable = "avg_length_stay_d",
+  Mean     = round(mean(dataset_pred_LOS$avg_length_stay_d, na.rm = TRUE), 1),
+  Median   = round(median(dataset_pred_LOS$avg_length_stay_d, na.rm = TRUE), 1),
+  Min      = round(min(dataset_pred_LOS$avg_length_stay_d, na.rm = TRUE), 1),
+  Max      = round(max(dataset_pred_LOS$avg_length_stay_d, na.rm = TRUE), 1),
+  SD       = round(sd(dataset_pred_LOS$avg_length_stay_d, na.rm = TRUE), 1)
+)
+
+kable(
+  los_stats,
+  format = "html",
+  booktabs = TRUE,
+  digits = 1,
+  col.names = c("Variable", "Mean", "Median", "Min", "Max", "SD")
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+Average LOS is highly variable, with a mean of 9.4 days, a median of 7 days, and a very wide range from 0 to 284 days. This substantial dispersion is consistent with the relatively large prediction errors already observed for the naïve benchmark models: an RMSE of around 5–6 days corresponds to roughly half the mean LOS and is therefore unsurprising given the heavy upper tail and the presence of extreme outliers.
+
+These characteristics also *foreshadow the modelling limitations we expect* throughout the analysis, i.e. much of the unexplained variation reflecting genuine heterogeneity within clinical cases and group compositions which cannot be captured well in aggregated data, even with more flexible modelling techniques.
+
+### Visualizing relationships between predictors and LOS
+
+@fig-scatter_preanalysis reveals that continuous predictors exhibit mostly shallow and somewhat wiggly nonlinearities rather than strong structural patterns. These associations seem weak because the smooth trends move only marginally relative to the large residual variability, and the point clouds display little directional structure, indicating that the predictors explain only a small fraction of the dispersion in log-LOS, i.e. much of the variability lies outside the range that these smoothers can meaningfully capture. Overall:
+
+-   LOS tends to be slightly shorter when canton-level care is more geographically dispersed (higher entropy)
+-   in line with this, greater concentration in a single canton or region shows a mild tendency toward longer stays, though the relationship is more irregular and changes direction across the predictor range
+-   a higher share of cases treated in central clinics is associated with shorter LOS resp. a higher share in general clinics corresponds to longer LOS, which may point to a modest shortening effect in more centralised or specialised care settings
+-   LOS shows a gradual downward trend over time, consistent with system-wide reductions in average length of stay
+
+```{r}
+#| label: fig-scatter_preanalysis
+#| fig-cap: "LOS and continuous/count predictors with smoothers"
+#| echo: false
+#| warning: false
+#| message: false
+
+predictor_vars <- c(
+  "canton_entropy_norm",
+  "largest_canton_share",
+  "largest_region_share",
+  "share_generalclinics",
+  "share_centralclinics"
+)
+
+dataset_pred_LOS |> 
+  mutate(year_numeric = year(year)) |>
+  select(
+    log.avg_length_stay_d,
+    all_of(predictor_vars),
+    year_numeric
+  ) |>
+  pivot_longer(
+    cols = c(all_of(predictor_vars), year_numeric),
+    names_to = "variable",
+    values_to = "value"
+  ) |>
+  ggplot(aes(x = value, y = log.avg_length_stay_d)) +
+  geom_point(color = "steelblue", alpha = 0.2) +
+  geom_smooth(se = FALSE, color = "red", linewidth = 0.5) +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  theme_minimal(base_size = 11) +
+  labs(
+    x = "Count/cont. predictors",
+    y = "LOS (log-transformed)"
+  )
+```
+
+@fig-boxplots_factors shows substantial variability in log-transformed LOS across all categorical predictors, with a large number of outliers (greyed out) highlighting the pronounced dispersion of the response.
+
+-   Age shows a clear, systematic pattern: LOS increases steadily with age, and the IQRs for the youngest and oldest groups barely overlap, indicating a strong age gradient
+-   For the largest canton and largest region, only a few categories dominate the dataset, limiting the internal variation these factors can explain, although modest shifts in LOS between areas are still visible
+-   Male and female patients display almost identical LOS distributions, suggesting that sex explains little variation in LOS, despite later appearing statistically significant
+
+```{r}
+#| label: fig-boxplots_factors
+#| fig-cap: "Distribution LOS by categorical/binary predictors"
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 5.5
+#| fig-height: 5
+
+factor_vars <- c(
+  "sex",
+  "age_group",
+  "largest_region_name",
+  "largest_canton_name"
+)
+
+dataset_pred_LOS |>
+  mutate(across(all_of(factor_vars), as.character)) |>
+  select(log.avg_length_stay_d, all_of(factor_vars)) |>
+  pivot_longer(
+    cols = all_of(factor_vars),
+    names_to = "factor_name",
+    values_to = "factor_value"
+  ) |>
+  ggplot(aes(x = factor_value, y = log.avg_length_stay_d)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6, outlier.alpha = 0.3) +
+  facet_wrap(~ factor_name, scales = "free_x", ncol = 2) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  labs(
+    x = "Categorical/binary predictors",
+    y = "LOS (log-transformed)"
+  )
+```
+
+@fig-boxplot_diagnosis_top10 displays substantial variation in log-transformed LOS across the ten most frequent diagnosis groups. Even on the log scale, the distributions remain wide and contain numerous outliers, reflecting the high heterogeneity in LOS within diagnostic categories. At the same time, the boxplots reveal clear and systematic differences between diagnoses. These pronounced between-diagnosis contrasts suggest that diagnosis will be one of the dominant explanatory factors.
+
+```{r}
+#| label: fig-boxplot_diagnosis_top10
+#| fig-cap: "Distribution LOS by top 10 diagnosis categories"
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 5.5
+#| fig-height: 4
+
+# get top 10 diagnosis codes by number of observations
+top10_diag <- dataset_pred_LOS %>%
+  count(diagnosis_code, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  pull(diagnosis_code)
+
+# filter dataset for top 10
+dataset_pred_LOS %>%
+  filter(diagnosis_code %in% top10_diag) %>%
+  ggplot(aes(x = diagnosis_code, y = log.avg_length_stay_d)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6, outlier.alpha = 0.3) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5)
+  ) +
+  labs(
+    x = "Diagnosis (top 10 by frequency)",
+    y = "LOS (log-transformed)"
+  )
+```
+
+### Handling High-Cardinality Predictors {#sec-highCardinality}
+
+The models include high-cardinality categorical predictors, most notably the diagnosis variable with over 200 categories. Retaining the full factor is appropriate for prediction, as diagnosis is a key clinical determinant of LOS and omitting it would substantially reduce predictive performance.
+
+Because such factors are not interpretable through individual coefficients, only a few estimates are shown for illustration. Their overall importance is instead assessed using ANOVA-style tests (e.g. `drop1()`), which evaluate each predictor’s contribution conditional on all others.
+
+## Linear Model
+
+### Goal of the Linear Model
+
+The goal of the linear model is to explain variation in average length of stay (**LOS**) across demographic groups, diagnoses, temporal and structural hospital characteristics. It serves two purposes:
+
+-   *Interpretation of effects*: identify key drivers of LOS through easily interpretable coefficients.
+-   *Baseline comparison with other models*: provide a simple reference model against which more flexible methods (GAM, GLM, NN, SVM) can later be compared.
+
+### Model Rationale
+
+A linear model is an appropriate starting point because the response variable, average length of stay, is continuous, and linear regression provides an interpretable framework to quantify how each predictor influences LOS. The method estimates conditional effects, meaning each coefficient reflects the impact of a variable while holding all others constant, which is essential in a multivariate healthcare context with demographic, diagnostic, and structural factors acting simultaneously.
+
+### Selection of Predictors and Model Specification {#sec-linearPredictors}
+
+#### Baseline Model
+
+For the baseline linear model, and also for all subsequent models based on the similar use case, we model the log-transformed LOS as a function of core demographic, clinical, and temporal predictors that are expected to explain most of the systematic variation in LOS:
+
+-   `age_group`: capturing life-stage differences in morbidity, treatment needs, and recovery patterns, exploratory plots show a strong and monotonic age gradient
+-   `sex`: binary factor included as a standard demographic control. Although the raw LOS distributions for males and females are nearly identical, sex often appears statistically significant in large datasets and therefore belongs in a minimal specification
+-   `diagnosis_code`: the primary clinical condition (ICD-10 group), and we suspect by far the strongest determinant of LOS, as indicated by pronounced between-diagnosis differences in @sec-EDA
+-   `year_num`: a numeric temporal variable capturing the system-wide downward trend in LOS over time.
+
+We deliberately exclude variables such as `largest_region_name`, `largest_canton_name`, and the various supply-structure measures at this stage, as they show very limited variation and only a small number of categories appear frequently. Similarly, structural variables describing geographical concentration or clinic-type composition exhibit rather weak marginal associations with LOS in the exploratory analysis. Introducing them already in the baseline model would therefore add complexity without contributing meaningfully to explaining the main variation, which we expect to be driven predominantly by age, sex, diagnosis, and time.
+
+These predictors together form a transparent and parsimonious baseline specification shown in @eq-lmBaseline , against which extended models can later be compared:
+
+$$
+\scriptsize
+\begin{align*}
+\log(\text{LOS} + 1) &= \beta_0\\
+&\quad
++ \beta_1\text{age\_group} 
++ \beta_2\text{sex}
++ \beta_3\text{diagnosis\_code}
++ \beta_4\text{year\_num}\\
+&\quad 
++ \varepsilon
+\end{align*}
+$$ {#eq-lmBaseline}
+
+#### Extended Model
+
+The extended model (@eq-lmExtended) augments the baseline specification with structural, organisational, and spatial predictors that capture additional systematic differences in how care is delivered across Switzerland. These variables were selected based on patterns observed in the exploratory analysis.
+
+-   `largest_canton_name` and `largest_region_name`: categorical indicators of the dominant provider location for each group. Although only a few cantons or regions appear frequently, these factors capture persistent contextual differences across areas
+-   `largest_canton_share` and `largest_region_share`: measures of how concentrated care is in the leading canton or region. Higher concentration may reflect specialised treatment capacity or centralised service delivery
+-   `canton_entropy_norm`: a measure of how geographically dispersed hospitalisations are. More distributed care patterns were associated with slightly shorter LOS in @sec-EDA
+-   `share_generalclinics` and `share_centralclinics`: indicators of functional composition of providers. Groups with a higher share of cases treated in general hospitals resp. lower shares in central clinics tended to have somewhat longer LOS
+-   Interaction between `year_num` and `age_group`: this term allows age groups to follow different time trends, reflecting that improvements in care or demographic-specific developments may evolve differently over time
+
+We do not include a `year`and `diagnosis_code` interaction because the large number of diagnosis categories would create large model complexity through many additional trend components that might not be reliably estimated from aggregated data.
+
+$$
+\scriptsize
+\begin{align*}
+\log(\text{LOS} + 1) &= \beta_0\\
+&\quad
++ \beta_1\,\text{age\_group}
++ \beta_2\,\text{sex}
++ \beta_3\,\text{diagnosis\_code}
++ \beta_4\,\text{year\_num} \\
+&\quad
++ \beta_5\,\text{largest\_canton\_name}
++ \beta_6\,\text{largest\_region\_name} \\
+&\quad
++ \beta_7\,\text{largest\_canton\_share}
++ \beta_8\,\text{largest\_region\_share} \\
+&\quad
++ \beta_9\,\text{canton\_entropy\_norm}
++ \beta_{10}\,\text{share\_generalclinics}
++ \beta_{11}\,\text{share\_centralclinics} \\
+&\quad
++ \beta_{12}\bigl(\text{year\_num} \times \text{age\_group}\bigr) \\
+&\quad
++ \varepsilon
+\end{align*}
+$$ {#eq-lmExtended}
+
+### Model Estimation and Interpretation
+
+The linear model was fitted on the training dataset using the `lm()` function. As outlined in @sec-highCardinality, only the first few coefficient estimates are shown, while the overall relevance of high-cardinality factors is assessed using ANOVA-style tests in the next section.
+
+Given the aggregate nature of the dataset, *weighting observations by the number of stationary cases was considered to account for differences in the precision of group means*. However, applying such weights resulted in inflated in-sample fit and worse out-of-sample performance. Therefore models are *estimated without weights*.
+
+#### Baseline Model
+
+```{r}
+#| label: code-lmBaseline_fit
+#| echo: true
+#| message: false
+#| warning: false
+
+# Fit or load baseline linear model
+if (file.exists(path.model_lmBaseline)) {
+  lm_baseline <- readRDS(path.model_lmBaseline)
+} else {
+  lm_baseline <- lm(
+    log.avg_length_stay_d ~ age_group + sex + diagnosis_code + year_num,
+    data = dataset_pred_LOS_train,
+  )
+
+  saveRDS(lm_baseline, path.model_lmBaseline)
+}
+
+s <- summary(lm_baseline)
+
+coef_mat <- s$coefficients
+
+# Identify rows for age_group and diagnosis_code
+age_rows  <- grep("^age_group", rownames(coef_mat))
+diag_rows <- grep("^diagnosis_code", rownames(coef_mat))
+
+# Keep only the first three of each factor
+age_keep  <- head(age_rows, 3)
+diag_keep <- head(diag_rows, 3)
+
+# Keep all other coefficient rows
+other_keep <- setdiff(seq_len(nrow(coef_mat)), c(age_rows, diag_rows))
+
+# Combine all rows we want to show
+rows_to_show <- c(other_keep, age_keep, diag_keep)
+
+# Preserve the original order
+rows_to_show <- sort(rows_to_show)
+
+# Replace in summary object
+s$coefficients <- coef_mat[rows_to_show, ]
+
+s
+```
+
+The baseline linear model explains a large share of LOS variation, with an $adj. R^2$ of 0.76, indicating that age, sex, diagnosis, and time collectively account for most systematic differences in log-transformed LOS. The model is globally highly significant (p \< 2.2e-16), i.e. the set of predictors jointly improves model fit far beyond what would be expected under the null hypothesis that none of them have an effect.
+
+-   The intercept represents the expected log-LOS for the reference category (youngest age group, female, diagnosis reference group, at year zero of the coding scheme)
+-   Several age groups show statistically significant deviations from this baseline, reflecting meaningful differences in LOS across life stages. For example, children aged 05–09 have roughly 5% shorter LOS than the youngest group, while adolescents aged 15–19 show about 2% longer stays, other contrasts are smaller and not always statistically clear
+-   The coefficient for sex is small in magnitude (roughly 1% shorter LOS for men) but statistically significant
+-   Diagnosis indicators exhibit sizeable effects, with some groups showing 30–40% shorter or longer LOS relative to the reference category, confirming diagnosis as one of the dominant determinants of LOS
+-   The negative and highly significant year coefficient captures a steady decline in LOS of about 2–3% per year, consistent with the system-wide temporal trend observed in the exploratory analysis
+
+#### Extended Model
+
+```{r}
+#| label: code-lmExtended_fit
+#| echo: true
+#| message: false
+#| warning: false
+
+# Fit or load extended linear model
+if (file.exists(path.model_lmExtended)) {
+  lm_extended <- readRDS(path.model_lmExtended)
+} else {
+  lm_extended <- lm(
+    log.avg_length_stay_d ~
+      age_group +
+      sex +
+      diagnosis_code +
+      year_num +
+      largest_region_name +
+      largest_canton_name +
+      largest_canton_share +
+      largest_region_share +
+      canton_entropy_norm +
+      share_generalclinics +
+      share_centralclinics +
+      year_num:age_group,
+    data = dataset_pred_LOS_train
+  )
+
+  saveRDS(lm_extended, path.model_lmExtended)
+}
+
+s <- summary(lm_extended)
+coef_mat <- s$coefficients
+
+# ---------------------------------------
+# Identify factor-like predictors in the model
+# ---------------------------------------
+
+factor_prefixes <- c(
+  "^age_group",
+  "^sex",
+  "^diagnosis_code",
+  "^largest_region_name",
+  "^largest_canton_name"
+)
+
+# Add correct interaction prefix (age_group comes first)
+interaction_prefix <- "^age_group.*:year_num"
+
+# Collect rows for main factor effects
+factor_keep <- c()
+
+for (prefix in factor_prefixes) {
+  rows <- grep(prefix, rownames(coef_mat))
+  factor_keep <- c(factor_keep, head(rows, 3))
+}
+
+# Collect rows for interaction terms (first 3 only)
+interaction_rows <- grep(interaction_prefix, rownames(coef_mat))
+interaction_keep <- head(interaction_rows, 3)
+
+# All model rows belonging to factors or interactions
+all_factor_rows <- c(
+  unlist(lapply(factor_prefixes, function(p) grep(p, rownames(coef_mat)))),
+  interaction_rows
+)
+
+# Keep all non-factor rows fully
+other_keep <- setdiff(seq_len(nrow(coef_mat)), all_factor_rows)
+
+# Combine and sort
+rows_to_show <- sort(c(other_keep, factor_keep, interaction_keep))
+
+# Replace in summary output
+s$coefficients <- coef_mat[rows_to_show, ]
+
+s
+```
+
+The extended linear model yields an $adj. R^2$ of 0.761, essentially unchanged from the baseline model (0.760). This confirms that, despite adding structural, geographic, and institutional predictors, the model *explains virtually no additional variation in log-LOS* beyond what is already captured by age, sex, diagnosis and the overall time trend. The global F-test remains highly significant, reflecting that the full set of predictors collectively improves fit relative to an intercept-only model.
+
+Among the newly introduced variables, several structural and regional effects are statistically detectable but modest in size. The concentration measures (`largest_canton_share`, `largest_region_share`, `canton_entropy_norm`) display negative coefficients, implying that in a linear model more concentrated or centralised care settings are associated with slightly shorter LOS, though the magnitudes remain small. Some location indicators, such as "Région lémanique" or the canton "Vaud", show minor upward shifts relative to their reference categories, while others have no clear effect. The interaction terms between `year_num` and `age groups` are small and statistically weak, indicating that age groups do not follow meaningfully different linear time trends.
+
+Overall, while the extended model incorporates additional geographic and supply-side structure, its *explanatory power remains almost identical to the baseline*, and the incremental predictors generate only minor adjustments in expected LOS. This reinforces that the main drivers of LOS in this aggregated data remain demographic and diagnostic characteristics rather than institutional or regional factors.
+
+### Testing Contributions of Predictors (ANOVA)
+
+To assess whether all predictors contribute meaningfully to the linear model, we performed a formal significance test using the `drop1()` function with F-tests. Especially for categorical variables with many levels (e.g., `diagnosis_code`), this method evaluates the overall contribution of the factor rather than individual coefficients.
+
+#### Baseline Model
+
+```{r}
+#| label: code-fTest-lmBaseline
+drop1(lm_baseline, test = "F")
+```
+
+-   Removing `diagnosis_code` leads to a very large loss of fit (F ≈ 1007), confirming it as the dominant clinical predictor.
+-   Removing `age_group` also substantially worsens the model (F ≈ 2343), reflecting the strong life-stage gradient in LOS.
+-   Removing `year_num` produces the largest deterioration (F ≈ 14 933), consistent with the pronounced downward trend in LOS over time.
+-   Removing `sex` results in only a minor change in fit (F ≈ 10), indicating a statistically detectable but substantively small effect driven by the large sample size.
+
+Taken together, the `drop1()` test shows that excluding any of these variables would degrade model fit far more than expected under a model where the term has no explanatory value. For this reason, all predictors are retained in the baseline linear model.
+
+#### Comparing Baseline with Extended Model
+
+We also compare the baseline and extended specifications. The detailed ANOVA (`drop1`) results for the extended model alone are reported in Appendix @sec-appendixa.
+
+```{r}
+#| label: code-lm-anovaCompare
+#| echo: true
+#| message: false
+#| warning: false
+
+# Load models (already estimated earlier)
+lm_base <- lm_baseline
+lm_ext  <- lm_extended
+
+# ANOVA comparison: baseline vs. extended model
+anova(lm_base, lm_ext)
+```
+
+The drop1 results indicate statistical relevance for overall model fit but do not reflect effect sizes. Despite several additional terms being statistically significant, we saw that the $adj. R^2$ remains virtually unchanged, indicating only marginal improvements in fit. This is confirmed by the ANOVA comparison: although the extended model significantly reduces RSS (F ≈ 8.8, p \< 2.2e-16), the gain is negligible relative to total residual variation.
+
+Overall, the baseline model already captures the dominant structure in the data, and the additional variables provide only minor refinements that are unlikely to improve out-of-sample prediction.
+
+### Model diagnostics
+
+For illustration purposes we restrict diagnostics to the baseline model. The diagnostic patterns of the extended model are similar but not reported.
+
+```{r}
+#| label: fig-lmDiagnostics
+#| fig-cap: "Diagnostic plots for the linear model"
+#| fig-show: hold
+#| echo: false
+#| fig-width: 6
+#| fig-height: 5
+
+par(mfrow = c(2, 2))
+plot(lm_baseline)
+par(mfrow = c(1, 1))  # resetx
+```
+
+The Residuals vs Fitted and Scale–Location plots indicate mild non-linearity and increasing residual spread at higher fitted values, suggesting some heteroscedasticity. The Q–Q plot shows clear tail departures from normality, which is expected given the heavy-tailed nature of LOS even after log transformation. As a result, standard errors and significance tests may be somewhat optimistic.
+
+The Residuals vs Leverage plot reveals a small number of moderately influential observations, though none exceed Cook’s distance thresholds. Overall, the diagnostics do not invalidate the model but suggest being cautiouswhen interpreting inference particularly for extreme values.
+
+### Predictive Performance and Final Model Selection
+
+To assess the out-of-sample performance of the linear model, a 3-fold time-based cross-validation was conducted on the training data. The folds were constructed using an expanding-window approach, where the model is repeatedly fitted on all years up to a certain point and evaluated on the subsequent block of years. This setup mirrors the temporal structure of the data, prevents information leakage from future periods, and provides a realistic estimate of forecasting performance. For each fold, RMSE values were computed on the log-transformed LOS metric, and the fold-specific errors were averaged to obtain a stable performance measure. The resulting cross-validated RMSE values are shown in Table @tbl-lm-kfold-results.
+
+```{r}
+#| label: code-linearModel-kfoldCV
+#| echo: true
+#| message: false
+#| warning: false
+
+train_data <- dataset_pred_LOS_train %>% arrange(year_num)
+
+years_all <- sort(unique(train_data$year_num))
+n_years   <- length(years_all)
+n_folds   <- 3
+
+# segment years into (n_folds + 1) ordered blocks
+year_idx <- seq_len(n_years)
+seg_ids  <- cut(year_idx, breaks = n_folds + 1, labels = FALSE)
+segments <- split(years_all, seg_ids)
+
+# storage
+rmse_baseline_log <- numeric(n_folds)
+rmse_extended_log <- numeric(n_folds)
+
+rmse_baseline_los <- numeric(n_folds)
+rmse_extended_los <- numeric(n_folds)
+
+mae_baseline_log  <- numeric(n_folds)
+mae_extended_log  <- numeric(n_folds)
+
+mae_baseline_los  <- numeric(n_folds)
+mae_extended_los  <- numeric(n_folds)
+
+for (k in seq_len(n_folds)) {
+
+  valid_years <- segments[[k + 1]]
+  train_years <- unlist(segments[1:k])
+
+  train_fold <- train_data %>%
+    filter(year_num %in% train_years) %>%
+    droplevels()
+
+  valid_fold <- train_data %>%
+    filter(year_num %in% valid_years)
+
+  # align factor levels
+  for (v in names(train_fold)) {
+    if (is.factor(train_fold[[v]])) {
+      valid_fold[[v]] <- factor(valid_fold[[v]], levels = levels(train_fold[[v]]))
+    }
+  }
+
+  valid_fold <- valid_fold[complete.cases(valid_fold), ]
+
+  # -----------------------
+  # baseline LM
+  # -----------------------
+  lm_b <- lm(
+    log.avg_length_stay_d ~
+      age_group +
+      sex +
+      diagnosis_code +
+      year_num,
+    data = train_fold,
+    #weights = stationary_cases
+  )
+
+  pred_b_log <- predict(lm_b, newdata = valid_fold)
+  true_log   <- valid_fold$log.avg_length_stay_d
+
+  rmse_baseline_log[k] <- sqrt(mean((true_log - pred_b_log)^2))
+  mae_baseline_log[k]  <- mean(abs(true_log - pred_b_log))
+
+  obs_los  <- exp(true_log) - 1
+  pred_los_b <- exp(pred_b_log) - 1
+
+  rmse_baseline_los[k] <- sqrt(mean((obs_los - pred_los_b)^2))
+  mae_baseline_los[k]  <- mean(abs(obs_los - pred_los_b))
+
+
+  # -----------------------
+  # extended LM
+  # -----------------------
+  lm_e <- lm(
+    log.avg_length_stay_d ~
+      age_group +
+      sex +
+      diagnosis_code +
+      year_num +
+      largest_region_name +
+      largest_canton_name +
+      largest_canton_share +
+      largest_region_share +
+      canton_entropy_norm +
+      share_generalclinics +
+      share_centralclinics +
+      year_num:age_group,
+    data = train_fold,
+    #weights = stationary_cases
+  )
+
+  pred_e_log <- predict(lm_e, newdata = valid_fold)
+
+  rmse_extended_log[k] <- sqrt(mean((true_log - pred_e_log)^2))
+  mae_extended_log[k]  <- mean(abs(true_log - pred_e_log))
+
+  pred_los_e <- exp(pred_e_log) - 1
+
+  rmse_extended_los[k] <- sqrt(mean((obs_los - pred_los_e)^2))
+  mae_extended_los[k]  <- mean(abs(obs_los - pred_los_e))
+}
+
+# averaged CV metrics
+avg_rmse_baseline_log <- mean(rmse_baseline_log)
+avg_rmse_extended_log <- mean(rmse_extended_log)
+
+avg_rmse_baseline_los <- mean(rmse_baseline_los)
+avg_rmse_extended_los <- mean(rmse_extended_los)
+
+avg_mae_baseline_log <- mean(mae_baseline_log)
+avg_mae_extended_log <- mean(mae_extended_log)
+
+avg_mae_baseline_los <- mean(mae_baseline_los)
+avg_mae_extended_los <- mean(mae_extended_los)
+
+cv_results_lm <- data.frame(
+Model = c("Linear model (baseline)", "Linear model (extended)"),
+RMSE_log  = c(avg_rmse_baseline_log,     avg_rmse_extended_log),
+RMSE_days = c(avg_rmse_baseline_los, avg_rmse_extended_los),
+MAE_log   = c(avg_mae_baseline_log,      avg_mae_extended_log),
+MAE_days  = c(avg_mae_baseline_los,  avg_mae_extended_los)
+)
+
+```
+
+```{r}
+#| label: tbl-lm-kfold-results
+#| tbl-cap: "Cross-validated predictive performance of baseline and extended linear models"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+
+kable(
+  cv_results_lm,
+  format = "html",
+  booktabs = TRUE,
+  digits = 4,
+  col.names = c(
+    "Model",
+    "Avg. RMSE (log-scaled)",
+    "Avg. RMSE (days)",
+    "Avg. MAE (log-scaled)",
+    "Avg. MAE (days)"
+  )
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+The cross-validation results in @tbl-lm-kfold-results show no meaningful predictive advantage of the extended specification over the baseline. RMSE and MAE on both the log scale and the LOS scale are almost identical, and in fact the baseline model performs marginally better in most available metrics. This confirms that the additional structural and regional predictors, although statistically detectable in-sample, do not translate into improved out-of-sample accuracy. As accuracy is comparable we *prefer the simpler baseline linear model for the final prediction comparison* (Occam's razor).
+
+## Estimating Non-Linear Effects with General Additive Models (GAM)
+
+### Goal
+
+We extend the linear model by allowing the continuous and count predictors to enter through smooth functions. The goal is to estimate LOS more flexibly while retaining categorical effects in their standard linear form.
+
+### Model Rationale
+
+While the linear model offers an important and interpretable baseline, the exploratory analysis suggested that several continuous and count predictors may exhibit non-linear relationships with LOS that a purely linear specification cannot fully capture (see @fig-scatter_preanalysis, e.g. `canton_entropy` or `share_generalclinics`). Building on this baseline, a GAM might provide the necessary flexibility by allowing these predictors to enter through smooth, data-driven functions (i.e. penalised regression splines, allowing for changes in non-linear manner) while keeping the categorical variables in their standard linear form.
+
+### Selection of Predictors and Model Specification
+
+#### Baseline Model
+
+The initial GAM builds on the baseline specification introduced in the linear model (@sec-linearPredictors), using the same demographic, clinical, and structural predictors that were shown to be relevant. From the Baseline model *only the year is continuous predictor, where a smoothing term is applicable*. All other predictors are dealt in the with in the same ways as in the linear model.
+
+$$
+\scriptsize
+\begin{aligned}
+\log(\text{LOS} + 1) 
+&= \beta_0\\
+&\quad
++ \beta_1\,\text{age\_group}
++ \beta_2\,\text{sex}
++ \beta_3\,\text{diagnosis\_code}\\
+&\quad
++ s(\text{year\_num})\\
+&\quad
++ \varepsilon
+\end{aligned}
+$$ {#eq-gamBaseline}
+
+#### Extended Model
+
+The extended GAM builds on the same structural, organisational, and spatial predictors introduced in the extended linear model, but allows the continuous/count components (year, age, dispersion, concentration, healthcare system structures) to enter through smooth terms, replacing linear effects with flexible smooth functions. The categorical predictors enter parametrically as in the linear model. Similar to the linear model we also include a factor dependent smooth term `s(year_num, by = age_group)` but refrain from including the year x diagnosis interaction (see @sec-linearPredictors).
+
+$$
+\scriptsize
+\begin{aligned}
+\log(\text{LOS} + 1) 
+&= \beta_0\\
+&\quad
++ \beta_1\,\text{age\_group}
++ \beta_2\,\text{sex}
++ \beta_3\,\text{diagnosis\_code}\\
+&\quad
++ \beta_4\,\text{largest\_region\_name}
++ \beta_5\,\text{largest\_canton\_name}\\
+&\quad
++ s(\text{year\_num})
++ s(\text{largest\_canton\_share})
++ s(\text{largest\_region\_share})\\
+&\quad
++ s(\text{canton\_entropy\_norm})
++ s(\text{share\_generalclinics})
++ s(\text{share\_centralclinics})\\
+&\quad
++ s(\text{year\_num},\, \text{by}=\text{age\_group})\\
+&\quad
++ \varepsilon
+\end{aligned}
+$$ {#eq-gamExtended}
+
+### Model Estimation and Interpretation
+
+Following the linear model, weighted estimation was considered but ultimately not applied as it led to the same issues as in the linear model, i.e. inflated in-sample fit and worse out-of-sample performance. As outlined in @sec-highCardinality we show only the first few estimates for illustration purposes.
+
+#### Baseline Model
+
+```{r}
+#| label: code-gamBaseline
+#| echo: true
+#| message: false
+#| warning: false
+
+# load model if it already exists
+if (file.exists(path.model_gamBaseline)) {
+  gam_baseline <- readRDS(path.model_gamBaseline)
+} else {
+
+# Baseline GAM: smooth only for year, all other predictors enter linearly
+  gam_baseline <- gam(
+    log.avg_length_stay_d ~ 
+      age_group +                    # ordered factor
+      sex +                          # binary factor
+      diagnosis_code +               # categorical diagnosis groups
+      s(year_num),                   # smooth term for continuous predictor year numeric
+    data = dataset_pred_LOS_train,
+    #weights = stationary_cases
+  )
+
+  saveRDS(gam_baseline, path.model_gamBaseline)
+
+}
+```
+
+```{r}
+#| label: code-gamBaselineSummary
+#| echo: false
+
+summary_gamBaseline <- summary(gam_baseline)
+
+p_tab <- summary_gamBaseline$p.table      # parametric coefficients
+s_tab <- summary_gamBaseline$s.table      # smooth terms (leave untouched)
+
+# rownames tell us which coefficients belong to which factor
+rn <- rownames(p_tab)
+
+# indices
+idx_age_group      <- grep("^age_group", rn)
+idx_diag_code      <- grep("^diagnosis_code", rn)
+
+# keep only first 3 of each factor
+idx_age_keep  <- idx_age_group[1:3]
+idx_diag_keep <- idx_diag_code[1:3]
+
+# all other parametric coefficients (the ones we keep fully)
+idx_other <- setdiff(seq_along(rn), c(idx_age_group, idx_diag_code))
+
+# final row order
+idx_final <- c(idx_age_keep, idx_diag_keep, idx_other) |> 
+  sort()
+
+# build shortened coefficient table
+p_tab_short <- p_tab[idx_final, , drop = FALSE]
+
+# store back into summary object
+summary_gamBaseline_short <- summary_gamBaseline
+summary_gamBaseline_short$p.table <- p_tab_short
+
+summary_gamBaseline_short
+```
+
+**Parametric effects (categorical predictors)**
+
+*Intercept:*<br> Represents the expected value of the response for a patient belonging to all reference categories of the categorical predictors, with the smooth term evaluated at its centred values. The intercept of 1.96 on the log-scale corresponds to a baseline LOS of approx. $exp(1.96) − 1 ≈ 7.1$ days.
+
+*Age group:*<br> Example: `age_group05-09 = –0.049 (p = 2.80e-13)`, relative to the reference group (0–4 years), children aged 5–9 have a statistically lower mean log-LOS. Rejecting the null of equal LOS implies a clinically small but systematic reduction in LOS of roughly 5% (after back-transforming from log-scale, applied to all coefficients in the following examples), holding all other constant. Almost all age groups have a statistically significant different effect on LOS compared to the reference group.
+
+*Diagnosis code*:<br> Example: `diagnosis_code003 = –0.44 (p ≈ 5.28e-05)`, this diagnosis group shows a clearly shorter LOS (≈36%) compared with the reference diagnosis, rejecting the null that diagnoses have equal expected LOS after controlling for demographic and structural factors. The detailed summary (not shown here) shows, that the majority but not all diagnosis categories have a statistically different effect on LOS compared to the reference diagnosis group.
+
+*Sex:*<br> Example: `sexmale = –0.006 (p = 0.00121)`, the null hypothesis of equal LOS between males and females is rejected. The effect is small (≈1% reduction) but systematic, indicating slightly shorter LOS for male patients.
+
+**Smooth term**
+
+The smooth term models the potentially non-linear effect of time (`year_num`). The effective degrees of freedom (edf = 8.91) indicate that the relationship is clearly not linear and rather wiggly. The very small p-value (p \< 2e-16) rejects the null hypothesis that the effect is zero or equivalent to a straight line.
+
+Coefficient estimates do not reveal anything on direction and magnitude of the effect of year. @fig-gamBaselineYear shows the effect of year on LOS, i.e. that earlier years tend to increase LOS and vice versa for recent years. Adding the residuals (right), also reveals that the reisduals are widely spread and the predictor might be of limited use.
+
+```{r}
+#| label: fig-gamBaselineYear
+#| fig-cap: "Baseline GAM smooth term for year with and without residuals"
+#| echo: true
+#| message: false
+#| warning: false
+#| fig-width: 5.5
+#| fig-height: 4
+
+par(mfrow = c(1, 2))  # two subplots in one figure
+
+plot(gam_baseline, scheme = 1, main = "Smooth term year", shade.col = "lightblue")
+plot(gam_baseline, scheme = 1, residuals = TRUE, main = "Smooth term year with residuals", shade.col = "lightblue")
+
+par(mfrow = c(1, 1))  # reset layout
+```
+
+**Model fit (R²)**
+
+The *adjusted R² of 0.764* and deviance explained of 76.4% indicate that the model accounts for a substantial share of the variation in log-LOS. The *GAM extends on the linear model* by allowing a non-linear relationship between patient volume and LOS, which the linear model forces into a straight line, but does not substantially increase the explanatory power.
+
+#### Extended Model
+
+```{r}
+#| label: code-gamExtended
+#| echo: true
+#| message: false
+#| warning: false
+
+# load model if it already exists
+if (file.exists(path.model_gamExtended)) {
+  gam_extended <- readRDS(path.model_gamExtended)
+} else {
+
+  # Extended GAM: add smoothers for geographic and system structure
+  gam_extended <- gam(
+    log.avg_length_stay_d ~ 
+      age_group +
+      sex +
+      diagnosis_code +
+      largest_region_name +
+      largest_canton_name +
+      s(year_num) +
+      s(share_generalclinics) +
+      s(share_centralclinics) +
+      s(canton_entropy_norm) +
+      s(largest_canton_share) +
+      s(largest_region_share) +
+      s(year_num, by = age_group),
+    data = dataset_pred_LOS_train,
+    #weights = stationary_cases
+  )
+  saveRDS(gam_extended, path.model_gamExtended)
+}
+```
+
+```{r}
+#| label: code-gamExtendedSummary
+#| echo: false
+
+summary_gamExtended <- summary(gam_extended)
+
+p_tab <- summary_gamExtended$p.table    # parametric coefficients
+s_tab <- summary_gamExtended$s.table    # smooth terms
+
+rn <- rownames(p_tab)
+
+## identify groups of parametric coefficients
+idx_age_group  <- grep("^age_group", rn)
+idx_diag_code  <- grep("^diagnosis_code", rn)
+
+## keep only first 3 coefficients for age_group and diagnosis_code
+idx_age_keep   <- idx_age_group[1:3]
+idx_diag_keep  <- idx_diag_code[1:3]
+
+## keep all remaining parametric coefficients in full
+idx_other <- setdiff(seq_along(rn), c(idx_age_group, idx_diag_code))
+
+## final coefficient order
+idx_final <- c(idx_age_keep, idx_diag_keep, idx_other) |> 
+  sort()
+
+## build shortened parametric table
+p_tab_short <- p_tab[idx_final, , drop = FALSE]
+
+## keep all non-interaction smooths
+idx_non_inter <- !grepl("^s\\(year_num\\):age_group", rownames(s_tab))
+
+## keep only first 3 year_num:age_group smooths
+idx_year_age <- which(grepl("^s\\(year_num\\):age_group", rownames(s_tab)))[1:3]
+
+idx_final <- c(which(idx_non_inter), idx_year_age) |> sort()
+
+s_tab_short <- s_tab[idx_final, , drop = FALSE]
+
+## store back into summary object
+summary_gamExtended_short <- summary_gamExtended
+summary_gamExtended_short$p.table <- p_tab_short
+summary_gamExtended_short$s.table <- s_tab_short
+
+summary_gamExtended_short
+```
+
+The interpretation principles remain the same as in the baseline model, i.e. categorical effects are understood relative to the reference categories, hypothesis tests evaluate departures from zero-effect on LOS, and smooth terms are centred so that parametric coefficients reflect adjusted differences. Only the specific magnitudes change as additional smooth terms are added. We therefore refrain from commenting all coefficients again and solely comment on the differences with respect to the baseline model.
+
+**Parametric effects (categorical predictors)**
+
+*Largest cantons/regions:*<br> Regional concentration aspects do not seem to have a statistically signifcant effect on LOS different from zero. If at all the region "Région lémanique" seems to have a weakly stat. significant different effect to the baseline region "Espace Mittelland" **Smooth terms**
+
+-   `s(year_num)` remains more or less unchanged compared to baseline model
+-   `s(share_generalclinics)` and `s(share_centralclinics)`, edf ≈ 7.6-8.6, p \< 2e-16, both variables show substantial and statistically strong non-linear relationships with LOS. This indicates that the supply structure of clinics migth influence LOS in non-linear ways.
+-   `s(canton_entropy_norm)` seems to have a effect different from zero or linear (edf = 3.6, p = 0.0005).
+-   the same holds for the degree of regional concentration (`s(largest_region_share)`, edf = 2.93, p = 0.0003)
+-   the additional effect on LOS of year depending on age_group (`s(year_num):age_group`) seems to be rather non-linear for the younger and older aged patients, while for medium aged patients the effect is, if at all rather linear (see @fig-gam-extended-selected for illustrative examples).
+
+A visual overview of these effects (without the high-dimensional interaction) is provided in @fig-gam-extended-first6 showing the curvature and the directions of the effects: year (negative time trend in LOS), and clinic-type shares (changing directions in relationship), slightly non-linear and with changing directions for canton entropy and visible non-linear patterns for the region-specific smooth term.
+
+```{r}
+#| label: fig-gam-extended-first6
+#| fig-cap: "First six smooth terms of the extended GAM"
+#| echo: false
+#| message: false
+#| warning: false
+#| fig-width: 5.5
+#| fig-height: 4
+
+par(mfrow = c(2, 3))  # 2 rows, 3 columns
+
+for (i in 1:6) {
+  plot(
+    gam_extended,
+    select = i,
+    shade = TRUE,
+    shade.col = "lightblue",
+    scheme = 1,
+    resid = FALSE,
+    main = paste("Smooth", i)
+  )
+}
+
+par(mfrow = c(1, 1))  # reset layout
+```
+
+```{r}
+#| label: fig-gam-extended-selected
+#| fig-cap: "Selected smooth terms for year age interaction of the extended GAM"
+#| echo: false
+#| message: false
+#| warning: false
+
+par(mfrow = c(1, 3))  # 1 row, 3 columns
+
+for (i in c(8, 15, 26)) {
+  plot(
+    gam_extended,
+    select = i,
+    shade = TRUE,
+    shade.col = "lightblue",
+    scheme = 1,
+    resid = FALSE,
+    main = paste("Smooth", i)
+  )
+}
+
+par(mfrow = c(1, 1))  # reset layout
+```
+
+**Model fit (R²)**
+
+Compared with the baseline GAM (and with the linear model) there is almost no increase in explanatory power of the extended model. This is in line with our intuition that demographic and in particular clinical aspect, i.e. diagnosis, are the main driver of length of stay. If the extended GAM at least refines the baseline model by capturing multiple sources of non-linearity and nevertheless increases predictive power of the GAM model class will be evaluated in @sec-GAMPred.
+
+### Testing Contributions of Predictors (ANOVA)
+
+To assess the predictors beyond their pointwise significance, we complement the in-sample interpretation with ANOVA-style tests. Because classical `drop1()` cannot validly refit GAMs, we rely on `anova(gam)`, which provides the appropriate tests for both parametric and smooth components within the penalised spline framework.
+
+#### Baseline Model
+
+Applying these tests to the baseline model allows us to examine which categorical and non-linear terms truly drive the model—information that is consistent with the linear model results but now incorporates non-linearity. The test reveals that all parametric predictors, (`age group` (p \< 2e-16), `diagnosis_code` (p \< 2e-16) and `sex` (p = 0.001), contribute significantly to explaining LOS and that removing any of these predictors would lead to a statistically meaningful loss of explanatory power and that the null hypothesis of “no effect” can be firmly rejected. The smooth term for `year` (edf = 8.2, p \< 2e-16) also clearly contributes. Overall, the ANOVA results are fully consistent with the in-sample summary and in line with the `drop1()` results from the linear model, which likewise suggested that all major predictors should be retained.
+
+```{r}
+#| label: code-FTestGamBaseline
+
+# ANOVA-style contribution tests for baseline GAM
+anova(
+  gam_baseline
+)
+```
+
+#### Comparing Baseline with Extended Model
+
+We again compare the baseline and extended specifications. The detailed ANOVA results for the extended model alone are reported in the Appendix @sec-appendixa.
+
+```{r}
+#| label: code-CompareGamBaselineExtended
+
+# Compare baseline and extended GAMs to assess improvement in model complexity
+anova(
+  gam_baseline,
+  gam_extended,
+  test = "F"
+)
+```
+
+The key statistic is the F-value of 7 with p \< 2.2e-16, indicating that the reduction in residual deviance achieved by adding the additional smooth terms is greater than expected by chance. Or put differently: that the null hypothesis, that the extended terms do not improve the model beyond the baseline specification can be rejected.
+
+Keeping in mind that the extended model only slightly increased the amount of explained variance ($adj. R2$) compared to the baseline model, this result needs to be reflected taking predictive performance into account.
+
+### Model diagnostics
+
+For illustration purposes we restrict diagnostics to the extended model. The diagnostic patterns of the baseline model were similar but are not reported.
+
+**Residual diagnostics**
+
+The residual plots (@fig-gamExtended-diagnostics) do not indicate major model violations. The QQ-plot shows generally good alignment with theoretical quantiles, with tail deviations, we would expect for log-transformed LOS similiar to the linear model. The residuals vs. linear predictor plot displays a dense, structureless cloud centered around zero and there is no visible heteroscedasticity, although visual interpretation is difficult due to the amount of datapoints. The residual histogram is near-symmetric around zero with slight skew, indicating that the model captures the central tendency well while minor asymmetries remain in the tails. The response–fitted plot shows the expected positive relationship with moderate spread at higher fitted values. Overall, the residual behaviour suggests that the extended, and also the baseline, GAM captures the main dependencies well.
+
+**Convergence and smoothing-parameter selection**
+
+Results are reported in the Appendix @sec-appendixa. The smoothing-parameter estimation converged cleanly, with a near-zero gradient and full model rank, indicating stable optimisation. The k-check evaluates whether each smooth has enough basis dimension to represent the underlying function: values of the k-index close to 1 and high p-values show that the chosen basis size is adequate for almost all smooths. Overall, the diagnostic checks confirm that smoothing and basis choices are appropriate.
+
+```{r}
+#| label: fig-gamExtended-diagnostics
+#| fig-cap: "Diagnostic plots for the extended GAM"
+#| echo: false
+#| results: "hide"
+#| message: false
+#| warning: false
+#| fig-width: 6
+#| fig-height: 5
+#| fig-show: hold
+
+par(mfrow = c(2, 2))
+gam.check(gam_extended)
+par(mfrow = c(1, 1))
+```
+
+### Predictive Performance and Final Model Selection {#sec-GAMPred}
+
+To validate the in-sample findings, a 3-fold time-based cross-validation was conducted on the training data. As in the linear model, the folds follow an expanding-window structure.[^5] In every fold, both the baseline and extended GAM were re-estimated on the respective training window and evaluated on the corresponding validation window, yielding fold-specific RMSE values that were then averaged. The resulting average RMSE values for both model specifications are reported in @tbl-gam-kfold-results-extended.
+
+[^5]: During cross-validation, the basis dimension k for the year smoothers was adjusted dynamically to the number of available training years in each fold to ensure stable estimation. In the final model comparison (@sec-ModelComparison), the model will be fitted on the full training period and evaluated on the separate test set and k will again be chosen based on the full set of available years.
+
+```{r}
+#| label: code-gam-kfold-cv-los
+#| echo: true
+#| message: false
+#| warning: false
+
+# load cv results if they already exists
+if (file.exists(path.model_gamCV)) {
+  cv_results_gam <- readRDS(path.model_gamCV)
+} else {
+
+  # protected copy, original must never be modified
+  train_data <- dataset_pred_LOS_train %>% arrange(year_num)
+
+  # unique years in training
+  years_all  <- sort(unique(train_data$year_num))
+  n_years    <- length(years_all)
+
+  # number of time-based folds
+  n_folds <- 3
+
+  # split years into (n_folds + 1) ordered segments:
+  year_idx <- seq_len(n_years)
+  seg_ids  <- cut(year_idx, breaks = n_folds + 1, labels = FALSE)
+  segments <- split(years_all, seg_ids)
+
+  # storage
+  rmse_baseline      <- numeric(n_folds)
+  rmse_extended      <- numeric(n_folds)
+  rmse_baseline_los  <- numeric(n_folds)
+  rmse_extended_los  <- numeric(n_folds)
+
+  mae_baseline       <- numeric(n_folds)
+  mae_extended       <- numeric(n_folds)
+  mae_baseline_los   <- numeric(n_folds)
+  mae_extended_los   <- numeric(n_folds)
+
+  for (k in seq_len(n_folds)) {
+
+    # validation years = next segment
+    valid_years <- segments[[k + 1]]
+
+    # training years = all earlier segments (expanding window)
+    train_years <- unlist(segments[1:k])
+
+    train_fold <- train_data %>%
+      filter(year_num %in% train_years) %>%
+      droplevels()
+
+    valid_fold <- train_data %>%
+      filter(year_num %in% valid_years)
+
+    # align factor levels
+    for (v in names(train_fold)) {
+      if (is.factor(train_fold[[v]])) {
+        valid_fold[[v]] <- factor(valid_fold[[v]], levels = levels(train_fold[[v]]))
+      }
+    }
+
+    valid_fold <- valid_fold[complete.cases(valid_fold), ]
+
+    # dynamic k for year smoothers
+    n_years_train <- length(unique(train_fold$year_num))
+    k_year <- min(10, n_years_train - 1)
+
+    ## baseline GAM
+    gam_b <- gam(
+      log.avg_length_stay_d ~ 
+        age_group +
+        sex +
+        diagnosis_code +
+        s(year_num, k = k_year),
+      #weights = stationary_cases,
+      data = train_fold
+    )
+
+    ## extended GAM
+    gam_e <- gam(
+      log.avg_length_stay_d ~ 
+        age_group +
+        sex +
+        diagnosis_code +
+        largest_region_name +
+        largest_canton_name +
+        s(year_num, k = k_year) +
+        s(share_generalclinics) +
+        s(share_centralclinics) +
+        s(canton_entropy_norm) +
+        s(largest_canton_share) +
+        s(largest_region_share) +
+        s(year_num, by = age_group, k = k_year),
+      #weights = stationary_cases,
+      data = train_fold
+    )
+
+    ## predictions
+    pred_b <- predict(gam_b, newdata = valid_fold)
+    pred_e <- predict(gam_e, newdata = valid_fold)
+
+    true_log <- valid_fold$log.avg_length_stay_d
+
+    ## RMSE log scale
+    rmse_baseline[k] <- sqrt(mean((true_log - pred_b)^2, na.rm = TRUE))
+    rmse_extended[k] <- sqrt(mean((true_log - pred_e)^2, na.rm = TRUE))
+
+    ## MAE log scale
+    mae_baseline[k] <- mean(abs(true_log - pred_b), na.rm = TRUE)
+    mae_extended[k] <- mean(abs(true_log - pred_e), na.rm = TRUE)
+
+    ## back-transformed values
+    obs_los    <- exp(true_log) - 1
+    pred_los_b <- exp(pred_b)   - 1
+    pred_los_e <- exp(pred_e)   - 1
+
+    ## RMSE LOS scale
+    rmse_baseline_los[k] <- sqrt(mean((obs_los - pred_los_b)^2, na.rm = TRUE))
+    rmse_extended_los[k] <- sqrt(mean((obs_los - pred_los_e)^2, na.rm = TRUE))
+
+    ## MAE LOS scale
+    mae_baseline_los[k] <- mean(abs(obs_los - pred_los_b), na.rm = TRUE)
+    mae_extended_los[k] <- mean(abs(obs_los - pred_los_e), na.rm = TRUE)
+  }
+
+  # averaged CV metrics
+  avg_rmse_baseline      <- mean(rmse_baseline)
+  avg_rmse_extended      <- mean(rmse_extended)
+  avg_rmse_baseline_los  <- mean(rmse_baseline_los)
+  avg_rmse_extended_los  <- mean(rmse_extended_los)
+
+  avg_mae_baseline       <- mean(mae_baseline)
+  avg_mae_extended       <- mean(mae_extended)
+  avg_mae_baseline_los   <- mean(mae_baseline_los)
+  avg_mae_extended_los   <- mean(mae_extended_los)
+
+  cv_results_gam <- data.frame(
+  Model = c("GAM (baseline)", "GAM (extended)"),
+  RMSE_log  = c(avg_rmse_baseline,     avg_rmse_extended),
+  RMSE_days = c(avg_rmse_baseline_los, avg_rmse_extended_los),
+  MAE_log   = c(avg_mae_baseline,      avg_mae_extended),
+  MAE_days  = c(avg_mae_baseline_los,  avg_mae_extended_los)
+  )
+
+  saveRDS(cv_results_gam, path.model_gamCV)
+}
+```
+
+```{r}
+#| label: tbl-gam-kfold-results-extended
+#| tbl-cap: "Cross-validated predictive performance of baseline and extended GAM models"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+kable(
+  cv_results_gam,
+  format = "html",
+  booktabs = TRUE,
+  digits = 4,
+  col.names = c(
+    "Model",
+    "Avg. RMSE (log-scaled)",
+    "Avg. RMSE (days)",
+    "Avg. MAE (log-scaled)",
+    "Avg. MAE (days)"
+  )
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+The cross-validation results in @tbl-gam-kfold-results-extended follow the same pattern as for the linear model: the baseline GAM performs slightly better across all metrics. The additional smooth terms and structural variables do not translate into improved out-of-sample accuracy, despite showing statistical relevance in-sample. As in the linear model, the absence of predictive gains and the principle of preferring simpler models support *selecting the baseline GAM for prediction*.
+
+## Neural Network
+
+### Goal
+
+Demonstrate a regression-based application of this more flexible modelling approach, closely aligned with the structure of the previously estimated models.
+
+### Model Rationale {#sec-annRationale}
+
+Neural networks can, in principle, learn complex nonlinearities and interactions that simpler models cannot represent explicitly. In our setting, however, we expect their advantages being limited by several structural factors:
+
+1.  The high cardinality of categorical predictors (especially diagnosis groups) leads to a wide, sparse input space, increasing model complexity and the risk of overfitting
+2.  Neural networks must learn category effects implicitly through many hidden-layer weights, making them more sensitive to rare categories
+3.  The aggregated nature of the data removes much of the fine-grained variation where neural networks typically provide benefits, leaving little additional structure for a flexible model to exploit
+
+Taken together, a neural network might be a relevant model class to evaluate too, but substantial predictive gains over simpler models will probably be unlikely in our context.
+
+### Selection of Predictors and Model Specification
+
+Both estimated neural networks use the same predictors as the baseline resp. extended models introduced earlier. Their roles and interpretive motivation have already been discussed in the linear and GAM sections (see e.g @sec-linearPredictors), they are reused unchanged to ensure a consistent modelling framework.
+
+The model specification follows a simple regression architecture with a single hidden layer, which we consider sufficient to capture the main nonlinearities and interactions in our tabular setting while avoiding unnecessary model complexity without meaningful representational benefits. As in the lecture, the network uses logistic activation in the hidden layer and a linear output unit to model the log-transformed average length of stay. The number of hidden units is tuned over a small grid (1–4 units), trying to bridge the gap between the high dimensionality of the input and the limited additional signal expected in aggregated data.
+
+### Model Estimation and Interpretation
+
+Both neural networks are estimated using the `caret` package, following the workflow from Lab 3 of the ANN lecture. In `caret`, centering and scaling via `preProcess` apply only to the predictors. The response must be transformed explicitly if desired. Following the ANN lecture, we apply min–max scaling to the response and standard centering/scaling to the predictors.
+
+Model tuning is performed using a 3-fold[^6] time-based cross-validation setup in `trainControl`, following the same expanding-window logic as used for the GAM models and reducing computation time while preserving temporal consistency. The final model is selected based on the cross-validated RMSE on the scaled response, while all reported performance measures are computed after back-transforming predictions to the original log scale to ensure full comparability with the other models.
+
+[^6]: we do not estimate a higher, more appropriate number of folds due to computational constraints and the characteristics of our dataset
+
+```{r}
+#| label: code-ann-setup
+#| echo: true
+#| message: false
+#| warning: false
+
+# -----------------------------
+# DEFINE BASELINE MODEL
+# -----------------------------
+nn_data <- dataset_pred_LOS_train |>
+  arrange(year_num) |>   # ensure correct temporal ordering
+  select(
+    log.avg_length_stay_d,
+    age_group,
+    sex,
+    diagnosis_code,
+    year_num
+  )
+
+# Split into x and y
+x_raw <- nn_data |> select(-log.avg_length_stay_d)
+y_raw <- nn_data$log.avg_length_stay_d
+
+# Dummy encoding for categorical variables
+# ----------------------------------------
+dummies <- dummyVars(~ ., data = x_raw, fullRank = TRUE)
+x_mat <- predict(dummies, x_raw) |> as.data.frame()
+
+# Centre & scale predictors
+# --------------------------
+pre_x <- preProcess(x_mat, method = c("center", "scale"))
+x_scaled <- predict(pre_x, x_mat)
+
+# Min–max scaling of the response variable
+# -----------------------------------------
+y_min <- min(y_raw)
+y_max <- max(y_raw)
+y_scaled <- (y_raw - y_min) / (y_max - y_min)
+
+# Time-based CV definition
+# ------------------------
+
+years_all <- sort(unique(nn_data$year_num))
+n_folds   <- 3                                # same as used for GAM
+n_years   <- length(years_all)
+
+# Split years into (n_folds + 1) ordered temporal segments
+seg_ids   <- cut(seq_len(n_years), breaks = n_folds + 1, labels = FALSE)
+segments  <- split(years_all, seg_ids)
+
+# Create caret index lists
+index    <- list()
+indexOut <- list()
+
+for (k in seq_len(n_folds)) {
+
+  # Validation years = the next temporal block
+  valid_years <- segments[[k + 1]]
+
+  # Training years = all earlier blocks (expanding window)
+  train_years <- unlist(segments[1:k])
+
+  index[[k]]    <- which(nn_data$year_num %in% train_years)
+  indexOut[[k]] <- which(nn_data$year_num %in% valid_years)
+}
+
+# Final trainControl with manual time-based folds
+nn_ctrl <- trainControl(
+  method      = "cv",
+  number      = n_folds,
+  index       = index,
+  indexOut    = indexOut,
+  returnResamp = "final"
+)
+
+# Tuning grid for the neural network (nnet)
+# -----------------------------------------
+nn_grid <- expand.grid(
+  size  = 1:4,                   
+  decay = c(0, 0.001, 0.01)
+)
+
+# -----------------------------
+# DEFINE EXTENDED MODEL
+# -----------------------------
+nn_ext_data <- dataset_pred_LOS_train |>
+  arrange(year_num) |>   # ensure temporal ordering
+  select(
+    log.avg_length_stay_d,
+    age_group,
+    sex,
+    diagnosis_code,
+    largest_region_name,
+    largest_canton_name,
+    year_num,
+    canton_entropy_norm,
+    share_generalclinics,
+    share_centralclinics,
+    largest_canton_share,
+    largest_region_share
+  )
+
+# Split into x and y
+x_raw_ext <- nn_ext_data |> select(-log.avg_length_stay_d)
+y_raw_ext <- nn_ext_data$log.avg_length_stay_d
+
+# Dummy encoding for categorical variables
+# ----------------------------------------
+dummies_ext <- dummyVars(~ ., data = x_raw_ext, fullRank = TRUE)
+x_mat_ext <- predict(dummies_ext, x_raw_ext) |> as.data.frame()
+
+# Center & scale predictors
+# --------------------------
+pre_x_ext <- preProcess(x_mat_ext, method = c("center", "scale"))
+x_scaled_ext <- predict(pre_x_ext, x_mat_ext)
+
+# Min–max scaling of response variable
+# -----------------------------------------
+y_min_ext <- min(y_raw_ext)
+y_max_ext <- max(y_raw_ext)
+y_scaled_ext <- (y_raw_ext - y_min_ext) / (y_max_ext - y_min_ext)
+
+# Time-based CV definition (3 folds)
+# ------------------------------------
+
+years_all <- sort(unique(nn_ext_data$year_num))
+n_folds   <- 3
+n_years   <- length(years_all)
+
+# Split years into (n_folds + 1) temporal segments
+seg_ids   <- cut(seq_len(n_years), breaks = n_folds + 1, labels = FALSE)
+segments  <- split(years_all, seg_ids)
+
+index_ext    <- list()
+indexOut_ext <- list()
+
+for (k in seq_len(n_folds)) {
+
+  # Validation years = segment k+1
+  valid_years <- segments[[k + 1]]
+
+  # Training years = all earlier segments (expanding window)
+  train_years <- unlist(segments[1:k])
+
+  index_ext[[k]]    <- which(nn_ext_data$year_num %in% train_years)
+  indexOut_ext[[k]] <- which(nn_ext_data$year_num %in% valid_years)
+}
+
+# Final caret trainControl with time-based CV
+nn_ctrl_ext <- trainControl(
+  method       = "cv",
+  number       = n_folds,
+  index        = index_ext,
+  indexOut     = indexOut_ext,
+  returnResamp = "final"
+)
+
+# Tuning grid (same architecture as baseline)
+# -----------------------------------------
+nn_grid_ext <- expand.grid(
+  size  = 1:4,
+  decay = c(0, 0.001, 0.01)
+)
+
+```
+
+```{r}
+#| label: code-ann-train-or-load
+#| echo: true
+#| message: false
+#| warning: false
+
+# Check whether model already exists
+if (file.exists(path.model_NNBaseline)) {
+  nn_baseline <- readRDS(path.model_NNBaseline)
+} else {
+  nn_baseline <- train(
+    x = x_scaled,          # was x_mat_scaled
+    y = y_scaled,
+    method   = "nnet",
+    tuneGrid = nn_grid,
+    trControl = nn_ctrl,   # time-based CV control
+    linout   = TRUE,
+    trace    = FALSE
+  )
+
+  saveRDS(nn_baseline, path.model_NNBaseline)
+}
+
+if (file.exists(path.model_NNExtended)) {
+  nn_extended <- readRDS(path.model_NNExtended)
+} else {
+  nn_extended <- train(
+    x = x_scaled_ext,      # scaled predictors (extended)
+    y = y_scaled_ext,      # scaled response
+    method    = "nnet",
+    tuneGrid  = nn_grid_ext,
+    trControl = nn_ctrl_ext,   # time-based CV (same logic as GAM)
+    linout    = TRUE,
+    trace     = FALSE
+  )
+
+  saveRDS(nn_extended, path.model_NNExtended)
+
+}
+```
+
+Unlike the linear and GAM models, the NN does not yield interpretable coefficients, significance levels, or effect estimates. Its internal parameters consist of hidden-layer weights that collectively form a non-linear prediction function but do not translate into meaningful, standalone effects of individual predictors. For this reason, beside showing the code we refrain from further interpretation resp. the ANOVA-style analysis of predictor contributions and proceed with assesssment of the selected archictecture and its predictive accuracy.
+
+### Model diagnostics
+
+```{r}
+#| label: tbl-nn-bestTune
+#| tbl-cap: "Best hyperparameter settings for the baseline and extended neural networks, 1 hidden layer"
+#| tbl-cap-location: bottom
+#| echo: false
+
+bt_base <- nn_baseline$bestTune
+bt_ext  <- nn_extended$bestTune
+
+nn_best <- data.frame(
+  Model = c("NN (baseline)", "NN (extended)"),
+  size  = c(bt_base$size, bt_ext$size),
+  decay = c(bt_base$decay, bt_ext$decay)
+)
+
+kable(
+  nn_best,
+  format = "html",
+  booktabs = TRUE,
+  digits = 4,
+  col.names = c("Model", "Hidden units (size)", "Weight decay")
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+The `bestTune` output in @tbl-nn-bestTune indicates that the optimal architecture consists of three hidden units with no weight decay, a pattern also visible in the cross-validation tuning plots shown in @fig-annResults.
+
+```{r}
+#| label: fig-annResults
+#| fig-cap: "Tuning plots of baseline and extended neural network models"
+#| echo: false
+#| message: false
+#| warning: false
+#| fig-width: 7
+#| fig-height: 3
+
+p_base <- nn_baseline$results |>
+  ggplot(aes(x = size, y = RMSE, color = factor(decay))) +
+  geom_line() +
+  geom_point() +
+  theme_minimal(base_size = 10) +
+  labs(
+    title = "NN Baseline",
+    x = "Hidden units",
+    y = "CV RMSE",
+    color = "Decay"
+  )
+
+p_ext <- nn_extended$results |>
+  ggplot(aes(x = size, y = RMSE, color = factor(decay))) +
+  geom_line() +
+  geom_point() +
+  theme_minimal(base_size = 10) +
+  labs(
+    title = "NN Extended",
+    x = "Hidden units",
+    y = "CV RMSE",
+    color = "Decay"
+  )
+
+p_base + p_ext
+```
+
+RMSE decreases consistently when moving from one to three hidden units, suggesting that small increases in network capacity improve predictive accuracy without causing overfitting. However, models with four hidden units fail to train reliably, we guess due to numerical instability once the architecture becomes unnecessarily complex relative to the available signal.<br> The cross-validated RMSE values show low variability across folds, indicating a stable learning process and no signs of sensitivity to resampling. Weight decay plays a secondary role and different levels do not materially improve performance.
+
+Overall, the diagnostics suggest that a modest, single-layer network is appropriate for this dataset as once the many categorical predictors are dummy-encoded, the remaining nonlinear signal is limited, and increasing network complexity adds parameters without uncovering additional structure and increasing predictive performance.
+
+### Predictive Performance and Final Model Selection
+
+For the neural network, model selection and performance evaluation are conducted jointly within the time-based cross-validation framework implemented in `caret`. The reported RMSE for the best-tuned architecture in @tbl-nn-performance therefore represents an out-of-sample performance estimate, making an additional baseline-versus-extended cross-validation unnecessary. For simplicity we only report RMSE on log-scale.
+
+```{r}
+#| label: tbl-nn-performance
+#| tbl-cap: "Predictive performance of the neural network models obtained from training CV"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+#| 
+# best-tuned baseline NN
+res_base <- nn_baseline$results %>%
+  filter(
+    size  == nn_baseline$bestTune$size,
+    decay == nn_baseline$bestTune$decay
+  )
+
+# best-tuned extended NN
+res_ext <- nn_extended$results %>%
+  filter(
+    size  == nn_extended$bestTune$size,
+    decay == nn_extended$bestTune$decay
+  )
+
+ann_results <- tibble::tibble(
+  Model     = c("Neural Network (baseline)", "Neural Network (extended)"),
+  RMSE_log  = c(res_base$RMSE,    res_ext$RMSE),
+  RMSE_SD   = c(res_base$RMSESD,  res_ext$RMSESD),
+  MAE_log   = c(res_base$MAE,     res_ext$MAE),
+  MAE_SD    = c(res_base$MAESD,   res_ext$MAESD)
+)
+
+kable(
+  ann_results,
+  format = "html",
+  booktabs = TRUE,
+  digits = 4,
+  col.names = c(
+    "Model",
+    "RMSE (log-scaled)",
+    "RMSE SD",
+    "MAE (log-scaled)",
+    "MAE SD"
+  )
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+The difference in cross-validated RMSE between the baseline and extended neural networks is negligible and well within resampling variability (RMSE SD), providing no empirical justification for preferring the more complex specification in subsequent out-of-sample evaluation.
+
+## Generalised Linear Model: Poisson
+
+### Goal
+
+The Poisson regression model is used to explain variation in the *rate of days of care per inpatient case* (i.e. average length of stay, LOS).
+
+The model serves two main purposes:
+
+**Interpretation**:<br> Quantifying how demographic, clinical, etc. predictors are associated with LOS, conditional on the number of stationary cases.
+
+**Comparison**:<br> Providing a *rate-based GLM baseline* that is \*directly comparable to the different models explaining and predicting log-transformed LOS (Linear model, GAM, SVM, neural network)
+
+### Model Rationale
+
+A Poisson model is appropriate as the response variable `days_care` represents a count, while the quantity of interest—length of stay (LOS) is defined as a rate (see @eq-FormulaLOS).
+
+By modelling `days_care` as the outcome and including $\log(\text{stationary\_cases})$ as an offset, the model directly targets the expected days of care per inpatient case, which corresponds to the expected LOS. Formally, the Poisson model assumes
+
+$$
+\scriptsize
+\log\{\mathbb{E}(\text{days\_care}_i)\}
+  = \log(\text{stationary\_cases}_i) + \eta_i,
+$$ {#eq-poissonEq1}
+
+which implies
+
+$$
+\scriptsize
+\mathbb{E}\!\left(
+  \frac{\text{days\_care}_i}{\text{stationary\_cases}_i}
+\right)
+= \exp(\eta_i),
+$$ {#eq-poissonEq2}
+
+where $\eta_i$ denotes the linear predictor consisting of demographic, diagnostic, temporal, and regional covariates. Thus, exponentiated coefficients represent multiplicative effects on LOS, interpreted as *rate ratios*.
+
+Compared with a linear model applied to log-transformed LOS, the Poisson specification respects the discrete nature of `days_care`, guarantees non-negative predictions, and provides a modelling framework widely used in epidemiology and health-services research for rate outcomes.
+
+### Selection of Predictors {#sec-glmPoisPredSelect}
+
+**Important note:**<br>For linear models, GAMs, and neural networks the extended models did not yield improved predictive performance compared to their baseline counterparts, despite increased complexity. Consequently, the baseline specification was retained as the final model within each class. Given this consistent pattern across model classes, we restrict the Poisson and binomial GLMs, as well as the SVM-based models, to their baseline specifications. Since more flexible models did not benefit from additional complexity, there is little reason to expect performance gains from extending these more restrictive models. This choice also reflects practical considerations regarding model parsimony and report scope.
+
+Our Poisson LOS model therefore uses the same *baseline predictors* as the linear/GAM/NN baselines to ensure comparability:
+
+-   **Demographics**
+    -   `age_group`: ordered factor, capturing life-stage differences in morbidity and recovery.
+    -   `sex`: binary factor (`male`, `female`).
+-   **Clinical context**
+    -   `diagnosis_code`: ICD-10 diagnosis group, the primary driver of expected LOS.
+-   **Temporal trend**
+    -   `year_num`: numeric calendar year, capturing changes in medical practice, guidelines, and hospital organisation.
+-   **Exposure (offset)**
+    -   `stationary_cases`: number of inpatient cases. This variable enters the model as `log(stationary_cases)` in the *offset*, so that the model explains *days of care per case* (rates) rather than absolute counts.
+
+This specification allows LOS differences to be explained by clinical, demographic, temporal, and structural factors, while normalising for group size through the offset.
+
+### Model specification
+
+The model for expected days of care is specified as a *Poisson GLM with log link and exposure offset*: In terms of the linear predictor, this can be written as
+
+$$
+\scriptsize
+\begin{align}
+\log\{\mathbb{E}(\text{days\_care}_i)\}
+&= \log(\text{stationary\_cases}_i)
++ \beta_0
++ \beta_1 \,\text{sex}_i
++ \beta_2 \,\text{age\_group}_i
++ \beta_3 \,\text{diagnosis\_code}_i
++ \beta_4 \,\text{year\_num}_i
+\end{align}
+$$ {#eq-poissonModel}
+
+Equivalently, the expected LOS per case can be expressed as
+
+$$
+\scriptsize
+\begin{align}
+\mathbb{E}(\text{LOS}_i)
+&=
+\mathbb{E}\!\left(
+\frac{\text{days\_care}_i}{\text{stationary\_cases}_i}
+\right)\\
+&=
+\exp\!\left(
+\beta_0
++ \beta_1 \,\text{sex}_i
++ \beta_2 \,\text{age\_group}_i
++ \beta_3 \,\text{diagnosis\_code}_i
++ \beta_4 \,\text{year\_num}_i
+\right).
+\end{align}
+$$ {#eq-poissonModel2}
+
+### Model Estimation and Interpretation
+
+The Poisson model is fitted on the training dataset. As in the other model sections, only a subset of the coefficient table is displayed for brevity.
+
+```{r}
+#| label: glm-poisson-los
+#| message: false
+#| warning: false
+
+if (file.exists(path.model_glmPoisBaseline)){
+  glm_pois_los <- readRDS(path.model_glmPoisBaseline)
+} else {
+  glm_pois_los <- glm(
+  days_care ~ sex + age_group + diagnosis_code + year_num,
+    data   = dataset_pred_LOS_train,
+    family = poisson(link = "log"),
+    offset = log(stationary_cases),
+    contrasts = list(age_group = contr.treatment)
+  )
+
+  saveRDS(glm_pois_los, path.model_glmPoisBaseline)
+}
+
+s_pois_los <- summary(glm_pois_los)
+# show only first few rows of coefficients for compact output
+head(s_pois_los$coefficients, n = 3)
+```
+
+To facilitate interpretation in terms of LOS rate ratios, exponentiated coefficients are computed:
+
+```{r}
+#| label: glm-poisson-los-ratios
+#| message: false
+#| warning: false
+
+exp_coef <- exp(coef(glm_pois_los))
+head(exp_coef, n = 10)
+interpretation_coefs <- exp_coef[c('sexmale', 'age_group65-69','diagnosis_code007', 'year_num')]
+print(interpretation_coefs)
+```
+
+-   A value of $\exp(\beta) > 1$ indicates a higher expected LOS compared with the reference category, holding all other variables constant.
+-   A value of $\exp(\beta) < 1$ indicates a lower expected LOS relative to the reference.
+
+To illustrate, selected coefficients are interpreted below:
+
+*Intercept:* Because `year_num` is coded as the calendar year, the intercept corresponds to the reference levels (baseline sex/age group/diagnosis) at `year_num = 0`, which is not meaningful on its own. We therefore interpret effects via *rate ratios* (exponentiated coefficients) relative to the baseline.
+
+*Age group:*<br> Example: if `age_group65-69` has a rate ratio of 1.76, patients aged 65–69 are expected to stay 76% longer than the reference group (0–4 years), holding all other factors constant. This reflects the higher morbidity burden and slower recovery typical of older patients.
+
+*Sex:*<br> Example: if `sexmale` = 0.98, male patients have approximately 2% shorter expected LOS than female patients, a small but systematic difference consistent with patterns observed in the linear model.
+
+*Diagnosis code:*<br> Diagnosis is the dominant clinical driver. Example: if `diagnosis_code007` = 2.41, these patients are expected to stay nearly two and a half times as long as the reference diagnosis, reflecting the nature of psychiatric inpatient care.
+
+*Year:*<br> The rate ratio for `year_num` 0.97, indicating virtually no temporal trend in LOS rates over the observed period. Each additional calendar year is associated with less than 0.03% change in expected LOS, suggesting that average length of stay has remained stable after controlling for demographic and diagnostic shifts.
+
+To visualise conditional effects, predictions are computed for specific scenarios.
+
+```{r}
+#| label: fig-pois-los-age
+#| fig-cap: "Predicted length of stay (days of care per case) by age group from the Poisson LOS model."
+#| echo: false
+#| warning: false
+#| message: false
+
+new_age_los <- expand.grid(
+  sex            = "female",
+  age_group      = levels(dataset_pred_LOS_train$age_group),
+  diagnosis_code = levels(dataset_pred_LOS_train$diagnosis_code)[1], # reference diagnosis
+  year_num       = median(dataset_pred_LOS_train$year_num),
+  stationary_cases = 1  # interpret predictions as LOS per case
+)
+
+new_age_los$pred_los <- predict(glm_pois_los, newdata = new_age_los, type = "response")
+
+new_age_los |>
+  ggplot(aes(x = age_group, y = pred_los, group = 1)) +
+  geom_line(colour = "steelblue") +
+  geom_point(colour = "steelblue") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(
+    x = "Age group",
+    y = "Predicted LOS (days per case)"
+  )
+```
+
+These plots are directly comparable to the corresponding visualisations from other model sections (see comparison in @sec-ModelComparison), but now display predicted LOS as a rate from the Poisson GLM.
+
+### Testing Contributions of Predictors (ANOVA)
+
+Since the quasi-Poisson model accounts for overdispersion, we use it for valid inference about predictor contributions. The F-test (rather than Chi-squared) is appropriate when the dispersion parameter is estimated.
+
+```{r}
+#| label: glm-poisson-drop1
+#| message: false
+#| warning: false
+
+drop1(glm_pois_los, test = "F")
+```
+
+The results of the F-test confirm that the baseline predictors contribute to explaining LOS rates:
+
+-   **`diagnosis_code`**: dominant clinical predictor (very large F-statistic).
+-   **`year_num`**: strong temporal trend in LOS rates over the observed period.
+-   **`age_group`** and **`sex`**: smaller but still meaningful demographic effects.
+
+This quasi-Poisson specification is kept intentionally parsimonious to match the baseline feature set used in the other models and to maintain comparability.
+
+### Model diagnostics
+
+Model diagnostics focus on goodness-of-fit and the ability to generalise to unseen data. First, fitted values are compared with observed values on the full dataset:
+
+```{r}
+#| label: fig-pois-los-fitted-vs-observed
+#| fig-cap: "Poisson LOS model: fitted versus observed days of care (log–log scale)."
+#| echo: false
+#| warning: false
+#| message: false
+
+dataset_pred_LOS_train.copy <- dataset_pred_LOS_train |> 
+  mutate(fit_los = fitted(glm_pois_los))
+
+dataset_pred_LOS_train.copy |>
+  ggplot(aes(x = fit_los, y = days_care)) +
+  geom_point(alpha = 0.3, colour = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  scale_x_log10() +
+  scale_y_log10() +
+  theme_minimal(base_size = 11) +
+  labs(
+    x = "Fitted days of care (log scale)",
+    y = "Observed days of care (log scale)"
+  )
+```
+
+Points close to the diagonal indicate a good match between fitted and observed days_care. Deviations reflect over- or under-estimation for specific strata.
+
+**Overdispersion check**
+
+A key assumption of the Poisson model is equidispersion (variance equals mean). Overdispersion occurs when the observed variance exceeds the mean, which can lead to underestimated standard errors. The dispersion parameter is estimated by comparing residual deviance to degrees of freedom:
+
+```{r}
+#| label: glm-poisson-overdispersion
+#| echo: true
+#| message: false
+
+dispersion <- deviance(glm_pois_los) / df.residual(glm_pois_los)
+dispersion
+```
+
+A value close to 1 indicates equidispersion; values substantially greater than 1 suggest overdispersion. Our dispersion parameter of approximately 97 indicates severe overdispersion – the observed variance is nearly 100 times larger than expected under the Poisson assumption. Consequently, the standard errors from the Poisson model are underestimated and p-values should be interpreted with caution.
+
+To address this, we refit the model using the quasi-Poisson defined on family, which estimates the dispersion parameter from the data rather than assuming it.
+
+**Quasi-Poisson model**
+
+```{r}
+#| label: glm-quasipoisson-los
+#| echo: true
+#| message: false
+
+if (file.exists(path.model_glmPoisQuasi)){
+  glm_quasi_los <- readRDS(path.model_glmPoisQuasi)
+} else {
+  glm_quasi_los <- glm(
+  days_care ~ sex + age_group + diagnosis_code + year_num,
+    data   = dataset_pred_LOS_train,
+    family = quasipoisson(link = "log"),
+  offset = log(stationary_cases),
+  contrasts = list(age_group = contr.treatment)
+  )
+
+  saveRDS(glm_quasi_los, path.model_glmPoisQuasi)
+}
+
+summary(glm_quasi_los)$dispersion
+```
+
+The estimated dispersion parameter confirms the overdispersion detected earlier. Crucially, the coefficient estimates remain identical to the Poisson model – only the standard errors are adjusted, increasing by a factor of approximately $\sqrt{97} \approx 10$.
+
+```{r}
+#| label: tbl-quasipoisson-comparison
+#| tbl-cap: "Comparison of standard errors: Poisson vs. Quasi-Poisson (first 5 coefficients)"
+#| tbl-cap-location: bottom
+#| echo: false
+#| message: false
+
+pois_coef <- summary(glm_pois_los)$coefficients[1:5, c("Estimate", "Std. Error")]
+quasi_coef <- summary(glm_quasi_los)$coefficients[1:5, c("Estimate", "Std. Error")]
+
+data.frame(
+  Coefficient = rownames(pois_coef),
+  Estimate = round(pois_coef[, 1], 4),
+  SE_Poisson = round(pois_coef[, 2], 4),
+  SE_QuasiPoisson = round(quasi_coef[, 2], 4)
+) |>
+  kable()
+```
+
+The quasi-Poisson model provides more reliable inference for understanding predictor effects. For predictive performance comparison with other models, both specifications yield identical fitted values.
+
+**Residual distribution**
+
+```{r}
+#| label: fig-pois-residuals
+#| fig-cap: "Distribution of Pearson residuals from the Poisson LOS model."
+#| echo: false
+#| message: false
+
+data.frame(residuals = residuals(glm_pois_los, type = "pearson")) |>
+  ggplot(aes(x = residuals)) +
+  geom_histogram(bins = 50, fill = "steelblue", colour = "white", alpha = 0.7) +
+  theme_minimal(base_size = 11) +
+  labs(x = "Pearson residuals", y = "Frequency")
+```
+
+The residual distribution is centered around zero. Heavy tails or strong asymmetry would indicate model misspecification; moderate deviations are expected given the heterogeneity in hospital data.
+
+We examine standard diagnostic plots for GLMs to assess model fit, followed by a specific check of fitted versus observed days.
+
+```{r}
+#| label: fig-pois-standard-diagnostics
+#| fig-cap: "Standard diagnostic plots for the quasi-Poisson model"
+#| echo: false
+#| warning: false
+#| fig-width: 6
+#| fig-height: 5
+
+par(mfrow = c(2, 2))
+plot(glm_pois_los)
+par(mfrow = c(1, 1))
+```
+
+The standard diagnostic plots for the Quasi-Poisson model show an acceptable fit given the nature of the data.
+
+-   The **Residuals vs Fitted** plot shows a relatively random cloud, indicating that the log-link function and the chosen predictors capture the main structural relationships well.
+
+-   The **Normal Q-Q plot** shows deviations at the tails. This is expected for hospital length-of-stay data, which typically exhibits a right-skewed distribution with some extreme values (long-stay patients).
+
+-   The **Scale-Location plot** remains relatively stable, suggesting that a possible Quasi-Poisson specification adequately handles the variance structure.
+
+-   Finally, the **Residuals vs Leverage** plot reveals no critical outliers with a Cook's distance exceeding 1, implying that no single observation disproportionately distorts the model parameters.
+
+### Predictive Performance and Final Model Selection
+
+The 3-fold expanding window cross-validation on the training set yields an average RMSE of approx. 6.45 days on the back-transformed scale, comparable to the previously evaluated models. As only baseline model is estimated, there's no model decision to take and baseline will be evaluated in the final comparison in @sec-ModelComparison.
+
+```{r}
+#| label: tab-GLM-Poisson-Cross-Validation
+#| tbl-cap: "Cross-validated performance of the Quasi-Poisson Model"
+#| tbl-cap-location: bottom
+#| echo: true
+#| message: false
+#| warning: false
+
+# ---------------------------------------------------------
+# Time-Series Cross-Validation (Expanding Window) - 3 Folds
+# ---------------------------------------------------------
+
+# Ensure data is sorted by time
+train_data_sorted <- dataset_pred_LOS_train %>% arrange(year_num)
+years_all <- sort(unique(train_data_sorted$year_num))
+n_years   <- length(years_all)
+n_folds   <- 3
+
+# Segments for folds
+year_idx <- seq_len(n_years)
+seg_ids  <- cut(year_idx, breaks = n_folds + 1, labels = FALSE)
+segments <- split(years_all, seg_ids)
+
+# Storage for metrics
+rmse_pois_los_cv <- numeric(n_folds)
+mae_pois_los_cv  <- numeric(n_folds)
+
+for (k in seq_len(n_folds)) {
+  
+  # Define Time Windows
+  valid_years <- segments[[k + 1]]
+  train_years <- unlist(segments[1:k])
+  
+  # Create Folds
+  train_fold <- train_data_sorted %>% filter(year_num %in% train_years)
+  valid_fold <- train_data_sorted %>% filter(year_num %in% valid_years)
+
+  # Handle Factor Levels (Prevent errors if new levels appear in validation)
+  valid_fold <- valid_fold %>%
+  filter(diagnosis_code %in% unique(train_fold$diagnosis_code))
+
+
+
+  # Fit Quasi-Poisson on Training Fold
+glm_fold <- glm(
+  days_care ~ sex + age_group + diagnosis_code + year_num,
+  data   = train_fold,
+  family = quasipoisson(link = "log"),
+  offset = log(stationary_cases),
+  contrasts = list(age_group = contr.treatment)
+)
+  
+  # Predict on Validation Fold (Response = Days of Care)
+  pred_days <- predict(glm_fold, newdata = valid_fold, type = "response")
+  
+  # Calculate LOS (undo offset)
+  los_obs  <- valid_fold$days_care / valid_fold$stationary_cases
+  los_pred <- pred_days / valid_fold$stationary_cases
+  
+  # Calculate Metrics for this Fold
+  rmse_pois_los_cv[k] <- sqrt(mean((los_obs - los_pred)^2, na.rm = TRUE))
+  mae_pois_los_cv[k]  <- mean(abs(los_obs - los_pred), na.rm = TRUE)
+}
+
+# Average Performance
+avg_rmse_pois <- mean(rmse_pois_los_cv)
+avg_mae_pois  <- mean(mae_pois_los_cv)
+
+# Output Results
+cv_results_pois <- data.frame(
+  Model = "GLM Quasi-Poisson (CV)",
+  Avg_RMSE_days = avg_rmse_pois,
+  Avg_MAE_days  = avg_mae_pois
+)
+
+kable(cv_results_pois, digits = 4) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+## Generalised Linear Model: Binomial
+
+### Goal
+
+The goal of the binomial model (logistic regression) is to predict whether a specific patient group will have a *"Long Stay"* or a *"Normal/Short Stay"* based on demographic and clinical characteristics. This classification task provides a complementary perspective to the regression models by focusing on the *risk of exceeding typical hospitalization durations*, which is crucial for capacity planning.
+
+### Model Rationale
+
+Since the original outcome `avg_length_stay_d` is continuous, we first need to transform it into a binary outcome. We define a `Long` as an average length of stay exceeding the median of the training population. We then use logistic regression, as are modelling the probability of an event ($P(Y=1)$), based on a *logit link function*:
+
+$$
+\scriptsize
+\log\left(\frac{P(\text{Long Stay})}{1 - P(\text{Long Stay})}\right) = \beta_0 + \beta_1 x_1 + \dots + \beta_k x_k
+$$ {#eq-logitLink}
+
+where $P(\text{Long Stay})$ is the probability of a long stay, and $x_1, \dots, x_k$ are the predictor variables. The coefficients, when exponentiated ($\exp(\beta)$), are interpreted as *Odds Ratios (OR)*.
+
+### Data Preparation: Defining "Long Stay"
+
+We first determine the median length of stay in the *training set* to serve as our cut-off threshold. It is crucial to calculate this threshold solely on training data to avoid data leakage. The threshold and the class distribution are:
+
+```{r}
+#| label: code-binomial-prep
+#| echo: true
+
+# 1. Determine Threshold (Median of Training Data)
+los_threshold <- median(dataset_pred_LOS_train$avg_length_stay_d)
+
+# 2. Create Binary Target Variable (1 = Long Stay, 0 = Normal Stay)
+# We apply this transformation to both Train and Test sets based on the Training threshold
+dataset_pred_LOS_train.copy <- dataset_pred_LOS_train |>
+  mutate(is_long_stay = if_else(avg_length_stay_d > los_threshold, 1, 0)) |>
+  mutate(is_long_stay = factor(is_long_stay, levels = c(0, 1), labels = c("Normal", "Long")))
+
+dataset_pred_LOS_test.copy <- dataset_pred_LOS_test |>
+  mutate(is_long_stay = if_else(avg_length_stay_d > los_threshold, 1, 0)) |>
+  mutate(is_long_stay = factor(is_long_stay, levels = c(0, 1), labels = c("Normal", "Long")))
+```
+
+```{r}
+#| label: tbl-binomial-classes
+#| tbl-cap: "Class definition and balance in the training set"
+#| tbl-cap-location: bottom
+#| echo: false
+
+class_table <- tibble(
+  Threshold_days = round(los_threshold, 2),
+  Nr_Normal = sum(dataset_pred_LOS_train.copy$is_long_stay == "Normal"),
+  Nr_Long   = sum(dataset_pred_LOS_train.copy$is_long_stay == "Long")
+)
+
+class_table |>
+  kable(
+    align = "l",
+    booktabs = TRUE,
+    col.names = c("LOS threshold (days)", "Normal stays", "Long stays")
+  ) |>
+  kableExtra::kable_styling(
+    full_width = FALSE,
+    position = "left",
+    font_size = 10
+  )
+```
+
+### Selection of Predictors and Model Specification
+
+To ensure a fair comparison regarding feature importance with the previous models (Linear, GAM, Poisson), we use the exact same set of predictors. As outlined in @sec-glmPoisPredSelect we only estimate the baseline model. Even though we are performing classification, the structural drivers are expected to remain relevant.
+
+The model is specified as:
+
+$$
+\scriptsize
+\begin{align}
+\text{logit}(P(\text{Long})) &= \beta_0 + \beta_1 \,\text{sex} + \beta_2 \,\text{age\_group} + \beta_3 \,\text{diagnosis\_code} + \beta_4 \,\text{year\_num}
+\end{align}
+$$ {#eq-logisticModel}
+
+### Model Estimation and Interpretation
+
+We fit the logistic regression model using family = binomial, and for simplicy again show only the first 3 coefficient estimates for the multidimensional predictors in @tbl-glm-binomial-coefs:
+
+```{r}
+#| label: glm-binomial-fit
+#| message: false
+#| warning: false
+
+if (file.exists(path.model_glmLogitBaseline)){
+  glm_bin_los <- readRDS(path.model_glmLogitBaseline)
+} else {
+  glm_bin_los <- glm(
+  is_long_stay ~ sex + age_group + diagnosis_code + year_num,
+    data   = dataset_pred_LOS_train.copy,
+    family = binomial(link = "logit"),
+    contrasts = list(age_group = contr.treatment)
+  )
+
+  saveRDS(glm_bin_los, path.model_glmLogitBaseline)
+}
+#exp(coef(glm_bin_los)) |> head(20)
+```
+
+```{r}
+#| label: tbl-glm-binomial-coefs
+#| tbl-cap: "Selected odds ratios from the baseline binomial GLM (first three levels per predictor)"
+#| tbl-cap-location: bottom
+#| echo: false
+
+# extract coefficient table from summary
+coef_mat <- summary(glm_bin_los)$coefficients
+
+coef_tbl <- as.data.frame(coef_mat) |>
+  tibble::rownames_to_column("term") |>
+  filter(term != "(Intercept)") |>
+  mutate(
+    predictor = case_when(
+      grepl("^sex", term)            ~ "sex",
+      grepl("^age_group", term)      ~ "age_group",
+      grepl("^diagnosis_code", term) ~ "diagnosis_code",
+      grepl("^year_num", term)       ~ "year_num",
+      TRUE                           ~ "other"
+    ),
+    odds_ratio = exp(Estimate)
+  ) |>
+  group_by(predictor) |>
+  slice_head(n = 3) |>
+  ungroup() |>
+  select(
+    predictor,
+    term,
+    odds_ratio,
+    `Std. Error`,
+    `Pr(>|z|)`
+  )
+
+coef_tbl |>
+  kable(
+    digits = 3,
+    align = "l",
+    booktabs = TRUE,
+    col.names = c(
+      "Predictor",
+      "Coefficient",
+      "Odds ratio",
+      "Std. error",
+      "p-value"
+    )
+  ) |>
+  kable_styling(
+    full_width = FALSE,
+    position = "left",
+    font_size = 10
+  )
+```
+
+**Interpretation of Coefficients (Odds Ratios):**
+
+-   OR \> 1: The predictor increases the odds of a Long Stay.
+
+-   OR \< 1: The predictor decreases the odds of a Long Stay.
+
+-   Example: If a specific diagnosis group has an OR of 2.0, patients in this group have double the odds of having a "Long Stay" compared to the reference diagnosis.
+
+### Testing Contributions of Predictors (ANOVA)
+
+Since the binomial model assumes fixed dispersion (dispersion = 1), we use the Chi-squared test (test = "Chisq") for the analysis of deviance.
+
+```{r}
+#| label: glm-binomial-drop1
+#| message: false
+#| warning: false
+
+drop1(glm_bin_los, test = "Chisq")
+```
+
+The ANOVA results show that:
+
+-   **`diagnosis_code`** and **`age_group`** remain the strongest predictors of whether a stay is classified as "Long" vs "Normal"
+-   **`year_num`** indicates a significant temporal trend in the probability of long stays contributing to overall explanatory power
+-   **`sex`** has a comparatively small effect in this classification setting but increases explanatory power compared to a model without
+
+### Model diagnostics
+
+For logistic regression, standard residual plots are difficult to interpret due to the binary nature of the outcome. Instead, we focus on the discrimination ability of the model by visualizing the distribution of predicted probabilities for both classes.
+
+```{r}
+#| label: fig-bin-separation
+#| fig-cap: "Distribution of predicted probabilities for Normal vs. Long stays."
+#| echo: false
+#| warning: false
+#| message: false
+
+# Add predictions to training data
+dataset_pred_LOS_train.copy$pred_prob <- predict(glm_bin_los, type = "response")
+
+dataset_pred_LOS_train.copy |>
+  ggplot(aes(x = pred_prob, fill = is_long_stay)) +
+  geom_density(alpha = 0.6) +
+  theme_minimal(base_size = 11) +
+  labs(
+    x = "Predicted Probability of Long Stay",
+    y = "Density",
+    fill = "True Class"
+  ) +
+  scale_fill_manual(values = c("steelblue", "orange"))
+```
+
+The density plot visualizes the model's ability to discriminate between the two classes:
+
+-   Left Side (Steelblue Curve): The distribution for true "Normal" stays peaks strongly towards the left (near probability 0). This indicates that for most patients with a short length of stay, the model correctly assigns a low probability of being a "Long Stay".
+
+-   Right Side (Orange Curve): The distribution for true "Long" stays shifts towards the right (higher probability). A peak near 1 indicates high confidence in identifying long-term patients.
+
+-   Overlap Area: There is an area of overlap in the middle (probabilities between roughly 0.3 and 0.7). This "grey zone" represents patients where the model is uncertain—likely cases where the diagnosis suggests a short stay, but age or other factors suggest a long stay (or vice versa).
+
+Overall, the visible separation between the two peaks suggests that the model has good discriminatory power, although the overlap confirms that predicting length of stay is not purely deterministic and contains some natural variance.
+
+### Predictive Performance and Final Model Selection {#sec-predPerfBin}
+
+Because no model selection or tuning is performed, predictive performance is evaluated directly on the held-out test set. Being the only classification model in this report we will also refrain from comparing it with the other models in @sec-ModelComparison.
+
+```{r}
+#| label: code-glmBin-Cross-Validation
+#| echo: false
+#| message: false
+#| warning: false
+
+# ---------------------------------------------------------
+# Time-Series Cross-Validation (Expanding Window) - 3 Folds
+# ---------------------------------------------------------
+
+# train_data_sorted_bin <- dataset_pred_LOS_train.copy %>% arrange(year_num)
+
+# # Storage
+# acc_cv  <- numeric(n_folds)
+# sens_cv <- numeric(n_folds)
+# spec_cv <- numeric(n_folds)
+
+# for (k in seq_len(n_folds)) {
+  
+#   # Define Windows (reuse segments from above)
+#   valid_years <- segments[[k + 1]]
+#   train_years <- unlist(segments[1:k])
+  
+#   train_fold <- train_data_sorted_bin %>% filter(year_num %in% train_years)
+#   valid_fold <- train_data_sorted_bin %>% filter(year_num %in% valid_years)
+  
+#   # Handle Factors (Drop unseen levels)
+#   valid_fold <- valid_fold %>%
+#     filter(diagnosis_code %in% unique(train_fold$diagnosis_code)) 
+
+  
+#   # Fit Binomial Model
+# glm_bin_fold <- glm(
+#   is_long_stay ~ sex + age_group + diagnosis_code + year_num,
+#   data   = train_fold,
+#   family = binomial(link = "logit"),
+#   contrasts = list(age_group = contr.treatment)
+# )
+  
+#   # Predict Probabilities
+#   pred_prob <- predict(glm_bin_fold, newdata = valid_fold, type = "response")
+
+#   # Classification (Threshold 0.5)
+#   pred_class <- factor(if_else(pred_prob > 0.5, "Long", "Normal"), levels = c("Normal", "Long"))
+
+#   # Confusion Matrix
+#   cm <- table(Predicted = pred_class, Actual = valid_fold$is_long_stay)
+
+#   # Metrics
+#   acc_cv[k]  <- sum(diag(cm)) / sum(cm)
+#   # Sensitivity (True Positive Rate for "Long")
+#   sens_cv[k] <- cm["Long", "Long"] / sum(valid_fold$is_long_stay == "Long")
+#   # Specificity (True Negative Rate for "Normal")
+#   spec_cv[k] <- cm["Normal", "Normal"] / sum(valid_fold$is_long_stay == "Normal")
+# }
+
+# # Results
+# cv_results_bin <- data.frame(
+#   Metric = c("Accuracy", "Sensitivity", "Specificity"),
+#   CV_Average = c(mean(acc_cv), mean(sens_cv), mean(spec_cv))
+# )
+
+# kable(cv_results_bin, digits = 4, caption = "Cross-validated classification metrics (Binomial GLM)") %>%
+#   kable_styling(full_width = FALSE, position = "left")
+```
+
+```{r}
+#| label: tbl-glmBin-test-evaluation
+#| tbl-cap: "Classification performance of the Binomial GLM on the test set"
+#| tbl-cap-location: bottom
+#| echo: true
+#| message: false
+#| warning: false
+# ---------------------------------------------------------
+# Test-set evaluation of Binomial GLM
+# (same logic as CV, no folds)
+# ---------------------------------------------------------
+
+# Create temporary prediction data
+test_pred_data <- dataset_pred_LOS_test.copy
+
+# Align factor levels to those used in training (model xlevels)
+for (v in names(glm_bin_los$xlevels)) {
+  test_pred_data[[v]] <- factor(
+    test_pred_data[[v]],
+    levels = glm_bin_los$xlevels[[v]]
+  )
+}
+
+# Keep only observations with supported factor levels
+test_pred_data <- test_pred_data %>%
+  filter(
+    if_all(
+      all_of(names(glm_bin_los$xlevels)),
+      ~ !is.na(.x)
+    )
+  )
+
+# Predict probabilities on test set
+pred_prob <- predict(
+  glm_bin_los,
+  newdata = test_pred_data,
+  type = "response"
+)
+
+# Classification (threshold = 0.5)
+pred_class <- factor(
+  if_else(pred_prob > 0.5, "Long", "Normal"),
+  levels = c("Normal", "Long")
+)
+
+# Confusion matrix
+cm <- table(
+  Predicted = pred_class,
+  Actual   = test_pred_data$is_long_stay
+)
+
+# Metrics
+acc_test  <- sum(diag(cm)) / sum(cm)
+sens_test <- cm["Long", "Long"] / sum(test_pred_data$is_long_stay == "Long")
+spec_test <- cm["Normal", "Normal"] / sum(test_pred_data$is_long_stay == "Normal")
+
+# Results table
+test_results_bin <- data.frame(
+  Metric = c("Accuracy", "Sensitivity", "Specificity"),
+  Test_Set = c(acc_test, sens_test, spec_test)
+)
+
+kable(
+  test_results_bin,
+  digits = 4
+) %>%
+  kableExtra::kable_styling(
+    full_width = FALSE,
+    position = "left"
+  )
+```
+
+The logistic regression model demonstrates *strong predictive power* and remarkable *balance* on the test set:
+
+-   *Overall Reliability*: With an *accuracy of 86.9%*, the model correctly classifies nearly 9 out of 10 patients into their respective length-of-stay category.
+-   *Balanced performance*: Sensitivity (80.5%) and specificity (90.65%) are both high, indicating good classification performance for both outcome categories. While the model is somewhat more accurate at identifying “Normal Stay” patients, it does not exhibit severe class imbalance or a strong bias toward the majority class
+-   *Implication*: For hospital management, the model can serve as a useful decision-support tool for capacity planning. It identifies a large share of high-resource patients while keeping false positives relatively low, although some long-stay cases remain undetected.
+
+## Support Vector Machine
+
+### Goal
+
+Estimate length of stay (LOS) using a Support Vector Regression model. SVR provides a margin-based, kernelised approach suitable for capturing non-linear relationships between demographic, diagnostic and temporal predictors and LOS.
+
+### Model Rationale
+
+Since the outcome variable `avg_length_stay_d` is continuous, we employ Support Vector Regression (SVR) to model the relationship between predictors and LOS. SVR is particularly effective for regression tasks where the relationship between predictors and outcome may be non-linear or complex. As described in @sec-annRationale we doubt that this is the case in our dataset.
+
+The SVR model aims to find a function that deviates from the actual observed values by a value no greater than a specified margin ($\epsilon$) while being as flat as possible. The Support Vector Regression can be formulated as the following optimization problem, which seeks to minimize model complexity while penalizing deviations outside an $\epsilon$-insensitive error margin.
+
+$$
+\frac{1}{2}\lVert w \rVert^{2} + C \sum_{i} (\epsilon_i + \epsilon_i^{*})
+$$ {#eq-SVR}
+
+**Regularization** $C$
+
+C parameter balances the trade-off between the model complexity and empirical error. To simplify, when C is large, the SVM tends to be overfitting while when C is small, the SVM tends to be underfitting.
+
+**Epsilon** $\epsilon$
+
+In support vector regression, ε defines the width of the ε-insensitive tube around the regression function within which prediction errors are ignored. Deviations smaller than ε incur zero loss, while only errors outside the tube are penalized. This controls the tradeoff between model flatness and tolerance to noise.
+
+### Selection of Predictors and Model Specification
+
+As outlined in @sec-glmPoisPredSelect we only estimate a SVR based on our baseline model specification, with `log.avg_length_stay_d` as our response variable and the following predictors:
+
+-   `age_group`
+-   `sex`
+-   `diagnosis_code`
+-   `year_num`
+
+Since the computational cost of SVR increases with dataset size, we use a subset of the training data for model fitting.
+
+```{r}
+#| label: code-svr-prepare
+#| echo: true
+#| message: false
+#| warning: false
+svr_dataset <- dataset_pred_LOS_train %>%
+  select(log.avg_length_stay_d, age_group, sex, diagnosis_code, year_num)
+
+svr_indices <- createDataPartition(
+  svr_dataset$log.avg_length_stay_d,
+  p = .8,
+  list = F
+)
+
+svr_train <- svr_dataset %>% slice(svr_indices)
+svr_test <- svr_dataset %>% slice(-svr_indices)
+
+svr_test_in <- svr_dataset %>%
+  slice(-svr_indices) %>%
+  select(-log.avg_length_stay_d)
+
+svr_test_truth <- svr_dataset %>%
+  slice(-svr_indices) %>%
+  pull(log.avg_length_stay_d)
+```
+
+While training we experienced difficutly to compute the model within a reasonable time frame. Therefore, we limit the hyperparameter tuning grid to a small set of values for `cost` and `epsilon`. We also use parallel processing to speed up the tuning process.
+
+```{r}
+#| label: code-svr-tuning
+#| echo: true
+#| warning: false
+#| message: false
+
+if (file.exists(path.model_svrBaseline)) {
+  svr_model <- readRDS(path.model_svrBaseline)
+} else {
+  svr_paralell_cl <- makeCluster(parallel::detectCores())
+  registerDoParallel(svr_paralell_cl)
+
+  svr_tune.out <- tune(
+    svm,
+    log.avg_length_stay_d ~ .,
+    data = svr_train,
+    kernel = "radial",
+    ranges = list(
+      cost = c(1, 10),
+      epsilon = c(0.5, 0.9)
+    ),
+    tunecontrol = tune.control()
+  )
+  stopCluster(svr_paralell_cl)
+
+  svr_model <- svr_tune.out$best.model
+  saveRDS(svr_model, path.model_svrBaseline)
+  saveRDS(svr_tune.out, path.model_svrTuneOut)
+}
+```
+
+### Model Estimation and Interpretation
+
+The best model found during hyperparameter tuning is:
+
+```{r}
+#| label: code-svr-model-summary
+print(svr_model)
+```
+
+The Model is a Support Vector Regression with Radial Kernel, Cost = 10 and Epsilon = 0.5. The model thus fits a smooth nonlinear function. A cost of 10 indicates a moderate penalty for misclassified points, balancing model complexity and generalization. An epsilon of 0.5 defines a margin of tolerance around the regression function, allowing for some deviation without penalty.
+
+### Model diagnostics
+
+Given the fact that the model has been trained on a dataset of 89990 rows and uses 19805 support vectors, we can conclude that approximately 22% of the training data points are support vectors. This indicates that a significant portion of the training data contributes to defining the regression function. The model is clearly overfitting and should be further regularized. Since time is limited, we keep the model as is for now.
+
+### Predictive Performance and Final Model Selection
+
+For the SVR, hyperparameter tuning and model selection are performed using cross-validation via the `tune()` procedure. The selected model therefore already reflects an out-of-sample performance estimate on the training data, making an additional baseline-versus-extended cross-validation unnecessary. For consistency with the other regression models, predictive performance is subsequently evaluated on the held-out test set in @sec-ModelComparison.
+
+# Comparison of Models {#sec-ModelComparison}
+
+@tbl-modelComparison summarizes the out-of-sample predictive performance of all regression-based models and naive benchmarks evaluated on the same held-out test set, using both the log-transformed LOS and the original LOS scale. All predictions are generated without refitting, with careful alignment of factor levels between training and test data to avoid information leakage and invalid predictions. The binomial GLM is not included, as it addresses a classification task rather than continuous LOS prediction.
+
+```{r}
+#| label: code-modelComparison
+#| echo: true
+#| warning: false
+#| message: false
+
+# ---------------------------------------------------------
+# Model comparison on test set (same data, no refitting)
+# with factor alignment based on fitted models
+# ---------------------------------------------------------
+
+# Load models
+lm_baseline   <- readRDS(path.model_lmBaseline)
+gam_baseline  <- readRDS(path.model_gamBaseline)
+nn_baseline   <- readRDS(path.model_NNBaseline)
+svr_baseline  <- readRDS(path.model_svrBaseline)
+glm_pois_q    <- readRDS(path.model_glmPoisQuasi)
+
+# ---------------------------------------------------------
+# Align factor levels using model xlevels
+# ---------------------------------------------------------
+
+align_to_model <- function(newdata, model) {
+  aligned <- newdata
+  
+  if (!is.null(model$xlevels)) {
+    for (v in names(model$xlevels)) {
+      if (v %in% names(aligned)) {
+        aligned[[v]] <- factor(
+          aligned[[v]],
+          levels = model$xlevels[[v]]
+        )
+      }
+    }
+    keep <- complete.cases(aligned[, names(model$xlevels), drop = FALSE])
+    aligned <- aligned[keep, ]
+  }
+  
+  aligned
+}
+
+# Use LM as reference (same baseline predictors for all models)
+test_pred_data <- align_to_model(
+  newdata = dataset_pred_LOS_test,
+  model   = lm_baseline
+)
+
+# ---------------------------------------------------------
+# True values (aligned)
+# ---------------------------------------------------------
+y_true_log <- test_pred_data$log.avg_length_stay_d
+y_true     <- exp(y_true_log) - 1
+
+# ---------------------------------------------------------
+# Linear model
+# ---------------------------------------------------------
+pred_lm_log <- predict(lm_baseline, newdata = test_pred_data)
+pred_lm     <- exp(pred_lm_log) - 1
+
+# ---------------------------------------------------------
+# GAM
+# ---------------------------------------------------------
+pred_gam_log <- predict(gam_baseline, newdata = test_pred_data)
+pred_gam     <- exp(pred_gam_log) - 1
+
+# ---------------------------------------------------------
+# Neural network
+# ---------------------------------------------------------
+nn_test <- test_pred_data |>
+  select(age_group, sex, diagnosis_code, year_num)
+
+x_test <- predict(dummies, nn_test) |> as.data.frame()
+x_test <- predict(pre_x, x_test)
+
+pred_nn_scaled <- predict(nn_baseline, x_test)
+pred_nn_log <- pred_nn_scaled * (y_max - y_min) + y_min
+pred_nn     <- exp(pred_nn_log) - 1
+
+# ---------------------------------------------------------
+# SVR
+# ---------------------------------------------------------
+svr_test <- test_pred_data |>
+  select(age_group, sex, diagnosis_code, year_num)
+
+pred_svr_log <- predict(svr_baseline, svr_test)
+pred_svr     <- exp(pred_svr_log) - 1
+
+# ---------------------------------------------------------
+# Quasi-Poisson (LOS derived from rate)
+# ---------------------------------------------------------
+pred_days <- predict(
+  glm_pois_q,
+  newdata = test_pred_data,
+  type = "response"
+)
+
+pred_pois <- pred_days / test_pred_data$stationary_cases
+
+# ---------------------------------------------------------
+# Performance table
+# ---------------------------------------------------------
+model_perf <- tibble(
+  Model = c(
+    "Linear model",
+    "GAM",
+    "Neural network",
+    "SVR",
+    "GLM Quasi-Poisson"
+  ),
+  RMSE_log = c(
+    sqrt(mean((y_true_log - pred_lm_log)^2)),
+    sqrt(mean((y_true_log - pred_gam_log)^2)),
+    sqrt(mean((y_true_log - pred_nn_log)^2)),
+    sqrt(mean((y_true_log - pred_svr_log)^2)),
+    NA
+  ),
+  MAE_log = c(
+    mean(abs(y_true_log - pred_lm_log)),
+    mean(abs(y_true_log - pred_gam_log)),
+    mean(abs(y_true_log - pred_nn_log)),
+    mean(abs(y_true_log - pred_svr_log)),
+    NA
+  ),
+  RMSE_days = c(
+    sqrt(mean((y_true - pred_lm)^2)),
+    sqrt(mean((y_true - pred_gam)^2)),
+    sqrt(mean((y_true - pred_nn)^2)),
+    sqrt(mean((y_true - pred_svr)^2)),
+    sqrt(mean((y_true - pred_pois)^2))
+  ),
+  MAE_days = c(
+    mean(abs(y_true - pred_lm)),
+    mean(abs(y_true - pred_gam)),
+    mean(abs(y_true - pred_nn)),
+    mean(abs(y_true - pred_svr)),
+    mean(abs(y_true - pred_pois))
+  )
+)
+```
+
+```{r}
+#| label: tbl-modelComparison
+#| tbl-cap: Out-of-sample predictive performance of all models and naive benchmarks on the test set (log-LOS and LOS scale)
+#| tbl-cap-location: bottom
+#| echo: false
+#| warning: false
+#| message: false
+
+# ---------------------------------------------------------
+# Add naive benchmarks to model comparison table
+# ---------------------------------------------------------
+
+naive_perf <- naive_results |>
+  rename(
+    RMSE_log  = RMSE_log,
+    RMSE_days = RMSE_days,
+    MAE_log   = MAE_log,
+    MAE_days  = MAE_days
+  )
+
+model_perf_full <- bind_rows(
+  model_perf,
+  naive_perf
+)
+
+kable(
+  model_perf_full,
+  digits = 3,
+  booktabs = TRUE,
+  col.names = c(
+    "Model",
+    "RMSE (log-LOS)",
+    "MAE (log-LOS)",
+    "RMSE (days)",
+    "MAE (days)"
+  )
+) %>%
+  kable_styling(full_width = FALSE, position = "left")
+```
+
+The results in @tbl-modelComparison show that none of the statistical or machine-learning models outperform the naive benchmarks. Both the *Last Year* and *Rolling Mean (3 Years)* approaches achieve the lowest errors on the log scale and on the LOS scale, indicating that simple historical averages capture most of the predictable structure in this aggregated dataset.
+
+Among the regression models, the linear model and GAM perform almost identically, confirming that additional nonlinear flexibility yields no meaningful gains. The neural network and SVR perform worse, particularly on the log scale, suggesting overfitting or limited additional signal. The same holds for the GLM Poisson model, predicting days of care, then converted to LOS. Overall, these findings reinforce that, given the high level of aggregation, LOS dynamics are dominated by stable historical patterns resp. underlying more granular data (e.g. patient details) rather than complex predictor interactions.
+
+Recall that in contrast, the binomial classification model in shows comparatively strong performance in its own task (see @sec-predPerfBin). With high and well-balanced sensitivity and specificity on the test set, it reliably distinguishes long from normal stays, indicating that while precise LOS prediction is difficult, the data contain sufficient signal to support robust risk stratification for capacity planning.
+
+The two panels in @fig-los-predictions provide an illustrative comparison of observed and predicted average length of stay on the test set. The left panel aggregates LOS by age group, while the right panel focuses on the ten most frequent diagnosis codes. The observed LOS is shown as a thick red line, with all model-based and naive predictions overlaid for direct visual comparison, highlighting how closely different approaches track the main age and diagnosis-specific patterns in the data.
+
+```{r}
+#| label: fig-los-predictions
+#| fig-cap: "Observed and predicted average length of stay (LOS) on the test set by age group (left) and by diagnosis code (top 10, right). Observed LOS is highlighted in red with increased line width."
+#| fig-cap-location: bottom
+#| echo: false
+#| message: false
+#| warning: false
+#| fig-width: 10
+#| fig-height: 5
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+
+# ---------------------------------------------------------
+# Prepare long-format plotting data (incl. naive benchmarks)
+# ---------------------------------------------------------
+
+plot_data <- test_pred_data %>%
+  left_join(bench_last_year, by = c("diagnosis_code", "age_group", "sex")) %>%
+  left_join(bench_roll3,     by = c("diagnosis_code", "age_group", "sex")) %>%
+  mutate(
+    Observed = y_true,
+    `Linear model` = pred_lm,
+    GAM = pred_gam,
+    `Neural network` = pred_nn,
+    SVR = pred_svr,
+    `GLM Quasi-Poisson` = pred_pois,
+    `Naive: Last Year` = exp(pred_log_last_year) - 1,
+    `Naive: Rolling Mean (3y)` = exp(pred_log_roll3) - 1
+  )
+
+plot_long <- plot_data %>%
+  select(
+    age_group, diagnosis_code,
+    Observed,
+    `Naive: Last Year`,
+    `Naive: Rolling Mean (3y)`,
+    `Linear model`,
+    GAM,
+    `Neural network`,
+    SVR,
+    `GLM Quasi-Poisson`
+  ) %>%
+  pivot_longer(
+    cols = -c(age_group, diagnosis_code),
+    names_to = "Model",
+    values_to = "LOS"
+  ) %>%
+  mutate(
+    Model = factor(
+      Model,
+      levels = c(
+        "Observed",
+        "Naive: Last Year",
+        "Naive: Rolling Mean (3y)",
+        "Linear model",
+        "GAM",
+        "Neural network",
+        "SVR",
+        "GLM Quasi-Poisson"
+      )
+    )
+  )
+
+# ---------------------------------------------------------
+# Manual aesthetics
+# ---------------------------------------------------------
+
+col_map <- c(
+  "Observed"               = "#B22222",
+  "Naive: Last Year"       = "#7F7F7F",
+  "Naive: Rolling Mean (3y)" = "#BDBDBD",
+  "Linear model"           = "#1F78B4",
+  "GAM"                    = "#6A3D9A",
+  "Neural network"         = "#E66101",
+  "SVR"                    = "#1B9E77",
+  "GLM Quasi-Poisson"      = "#8C510A"
+)
+
+lw_map <- c(
+  "Observed"               = 2,
+  "Naive: Last Year"       = 0.8,
+  "Naive: Rolling Mean (3y)" = 0.8,
+  "Linear model"           = 0.8,
+  "GAM"                    = 0.8,
+  "Neural network"         = 0.8,
+  "SVR"                    = 0.8,
+  "GLM Quasi-Poisson"      = 0.8
+)
+
+# ---------------------------------------------------------
+# Panel 1: Age groups
+# ---------------------------------------------------------
+
+plot_age <- plot_long %>%
+  group_by(age_group, Model) %>%
+  summarise(LOS = mean(LOS, na.rm = TRUE), .groups = "drop")
+
+p_age <- ggplot(
+  plot_age,
+  aes(x = age_group, y = LOS, color = Model, group = Model)
+) +
+  geom_line(aes(linewidth = Model)) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = col_map) +
+  scale_linewidth_manual(values = lw_map) +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.title = element_blank()
+  ) +
+  labs(
+    x = "Age group",
+    y = "Average LOS (days)",
+    title = "(a) By age group"
+  ) +
+  guides(linewidth = "none")
+
+# ---------------------------------------------------------
+# Panel 2: Diagnosis codes (top 10)
+# ---------------------------------------------------------
+
+plot_diag <- plot_long %>%
+  filter(diagnosis_code %in% top10_diag) %>%
+  group_by(diagnosis_code, Model) %>%
+  summarise(LOS = mean(LOS, na.rm = TRUE), .groups = "drop")
+
+p_diag <- ggplot(
+  plot_diag,
+  aes(x = diagnosis_code, y = LOS, color = Model, group = Model)
+) +
+  geom_line(aes(linewidth = Model)) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = col_map) +
+  scale_linewidth_manual(values = lw_map) +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5),
+    legend.title = element_blank()
+  ) +
+  labs(
+    x = "Diagnosis code (top 10)",
+    y = "Average LOS (days)",
+    title = "(b) By diagnosis code"
+  ) +
+  guides(linewidth = "none")
+
+# ---------------------------------------------------------
+# Combine panels with shared legend
+# ---------------------------------------------------------
+
+(p_age + p_diag) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+```
+
+@fig-los-predictions illustrates that all models closely track the systematic structure in LOS across age groups and major diagnosis categories. The age gradient and the relative ranking of diagnoses are reproduced well, with only small visual differences between model-based predictions and observed averages.
+
+At the same time, the comparatively large RMSE values reported earlier are not contradicted by this visual fit. The plots reflect group-level means, while RMSE is driven by observation-level errors, heavy-tailed LOS distributions, and substantial within-group heterogeneity. As a result, even small systematic deviations or a few extreme long-stay cases translate into large squared errors. The figure therefore confirms that the models capture relative patterns well, but that precise point prediction of LOS remains inherently difficult in this aggregated setting.
+
+# Conclusion
+
+This project set out to apply and compare a broad range of statistical and machine-learning models to a realistic, policy-relevant healthcare dataset, with a particular focus on predicting hospital length of stay (LOS). Using aggregated Swiss hospital data enriched with demographic, diagnostic, temporal, and structural information, we implemented linear models, GAMs, neural networks, support vector regression, and generalized linear models, alongside carefully defined naive benchmarks. A consistent time-based train–test split and comparable evaluation metrics ensured a fair and transparent comparison across model classes.
+
+Across all regression-based approaches, the central finding is that model complexity does not translate into better predictive performance in this setting. Linear models and GAMs perform almost identically, and the additional nonlinear flexibility offered by GAMs yields no meaningful improvement out of sample. Neural networks and SVR, despite their theoretical ability to capture complex interactions, perform worse and show signs of overfitting, reflecting the limitations imposed by high-cardinality categorical predictors and the strongly aggregated nature of the data. Likewise, the Poisson and quasi-Poisson GLMs provide interpretable rate-based modelling of LOS but do not outperform simpler alternatives in prediction. In contrast, the naive benchmarks based on historical averages consistently achieve the lowest errors, indicating that most predictable structure in LOS is already captured by stable past patterns rather than by complex combinations of covariates.
+
+At the same time, the analysis highlights an important distinction between prediction of exact LOS values and risk classification. While precise LOS prediction proves difficult with aggregated annual data, the binomial classification model performs remarkably well in distinguishing long from normal stays. High and well-balanced sensitivity and specificity on the test set show that the data contain sufficient signal for reliable risk stratification, even if point predictions of LOS remain noisy. From a practical perspective, this suggests that aggregated hospital data may be better suited for identifying high-risk patient groups than for forecasting exact lengths of stay.
+
+Overall, the results underscore a key methodological lesson: when working with highly aggregated healthcare data, parsimony matters. Simple, transparent models—and even naive historical benchmarks—can be hard to beat, while more flexible machine-learning methods offer limited added value without richer, more granular information. Substantive gains in LOS prediction would likely require patient-level data capturing comorbidities, treatment intensity, and clinical pathways. Within these constraints, this project demonstrates both the strengths and the limits of modern modelling techniques and highlights where such methods can still provide meaningful decision support, particularly in classification and capacity-planning contexts.
+
+::: {style="break-before: page; page-break-before: always;"}
+:::
+
+# Appendix A {#sec-appendixa .appendix}
+
+## Disclosure GenAI {.appendix}
+
+During the assignment we used ChatGPT and Claude as support tools, mainly for text and R code. For text, they were especially useful for translating German ideas into clear English and for shortening or polishing sections. This saved time and improved readability, though they were less effective for generating long, fully coherent passages without close guidance.
+
+In R, generative AI worked particularly well for standard coding tasks, such as creating and adjusting graphs, formatting tables, tuning ggplot aesthetics, and drafting small, self-contained code snippets. It was also helpful in interpreting model outputs, occasionally highlighting patterns or caveats that might otherwise have been overlooked. However, it proved unreliable for larger or multi-step analyses and sometimes produced incorrect logic or calculations. For this reason, all outputs were carefully verified by running the code, checking results against simple benchmarks, and consulting official documentation or other trusted sources.
+
+Overall, generative AI helped speed up routine tasks and supported exploratory interpretation, but it required continuous conceptual guidance and critical scrutiny. It was essential to challenge suggestions, clearly specify assumptions, and retain full control over methodological decisions. Used in this way, it added value without compromising correctness or scientific rigor.
+
+## Diagnosis Descriptions {.appendix}
+
+```{r}
+#| label: tbl-top10_diagnosis_mapping
+#| tbl-cap: "Top 10 diagnosis codes with descriptions"
+#| tbl-cap-location: bottom
+#| echo: false
+
+diagnosis_mapping %>%
+  filter(diagnosis_code %in% top10_diag) %>%
+  arrange(diagnosis_code) %>%
+  kable(
+    align = "l",
+    booktabs = TRUE,
+    col.names = c("Diagnosis Code", "Description")
+  ) %>%
+  kable_styling(full_width = FALSE, position = "left", font_size = 10)
+```
+
+## Significance of Predictors Extended Linear Model {.appendix}
+
+```{r}
+#| label: code-fTest-lmExtended
+drop1(lm_extended, test = "F")
+```
+
+-   As in the baseline, `diagnosis_code` remains the strongest contributor according to the drop1 test (F ≈ 1009), indicating that removing diagnosis would still lead to the largest deterioration in fit.
+-   The added interaction `age_group:year_num` is statistically relevant in the `drop1` sense (F ≈ 7.1), meaning it captures some additional structure in the data, even if the individual coefficients appear small
+-   Several new structural measures (e.g `largest_canton_share`, `canton_entropy_norm`, etc.) show statistically strong drop1 results (F ≈ 50–60), implying they improve model fit beyond chance
+-   Geographic identity variables (`largest_region_name`, `largest_canton_name`) and `share_centralclinics` also pass the drop1 test, whereas `share_generalclinics` contributes little
+-   The contribution of `sex` becomes even less pronounced (F ≈ 3.8), consistent with a weak demographic effect
+
+## Significance of Predictors Extended GAM Model {.appendix}
+
+For the extended GAM, ANOVA identifies which of the newly added smooth terms contribute meaningfully beyond the baseline structure. The key categorical predictors remain highly significant (e.g. `diagnosis_code` and `age_group` with p \< 2e-16, `sex` p = 3.49e-07), while the regional/cantonal predictors (e.g. `largest_canton_name`) no longer significantly contribute to the explanatory power. Strong contributions are observed for `s(year_num)` (edf ≈ 9), `s(share_generalclinics)` (edf ≈ 7.6), and `s(share_centralclinics)` (edf ≈ 8.6) all with p \< 2e-16. Dispersion across cantons (`canton_entropy`) also contributes to the models explanory power (edf = 3.6, p = 0.005). ANOVA also indicates that the effect of amount of regional concentration differs from zero. The diverse patterns of the factor-smooth interactions of year and age, i.e. younger and older age groups "matter" is also revealed in the ANOVA test (significant contribution).
+
+```{r}
+#| label: code-FTestGamExtended
+
+# ANOVA-style contribution tests for extended GAM
+anova(
+  gam_extended
+)
+```
+
+## Convergence and Smoothing-Parameter Selection GAM {.appendix}
+
+```{r}
+#| label: tbl-gamExtended-kindex
+#| tbl-cap: "Convergence and Smoothing Parameter Selection Extended GAM"
+#| tbl-cap-location: bottom
+#| echo: false
+#| results: "markup"
+#| message: false
+#| warning: false
+
+k.check(gam_extended)[, c("k'", "edf", "p-value")]
+```

@@ -1,0 +1,20 @@
+# created quarto files
+/analysis_files/libs/*
+analysis.html
+/analysis_files/figure-html/*
+/analysis_cache/html
+
+/konzept_files/libs/*
+konzept.html
+/konzept_files/figure-html/*
+
+# R Studio 
+.Rproj.user
+.Rhistory
+
+# Mac OSX
+.DS_Store
+
+# ignore model result files, but keep folder
+model_results/*
+!model_results/.gitkeep
